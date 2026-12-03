@@ -42,7 +42,7 @@ class Database:
                 sent_messages INTEGER NOT NULL DEFAULT 0,
                 invited_users INTEGER NOT NULL DEFAULT 0,
                 referral_user_id INTEGER,
-                balance INTEGER NOT NULL DEFAULT 0
+                balance REAL NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS premium (
                 user_id INTEGER PRIMARY KEY,
@@ -63,14 +63,43 @@ class Database:
                 is_deleted INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                days INTEGER NOT NULL,
+                price REAL NOT NULL,
+                method TEXT NOT NULL,
+                status TEXT NOT NULL,
+                invoice_id INTEGER,
+                pay_url TEXT,
+                receipt_file_id TEXT,
+                receipt_type TEXT,
+                comment TEXT,
+                handled_by INTEGER,
+                created_at TEXT NOT NULL,
+                paid_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS referral_rewards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id INTEGER NOT NULL,
+                buyer_id INTEGER NOT NULL,
+                referrer_id INTEGER NOT NULL,
+                level INTEGER NOT NULL,
+                percent REAL NOT NULL,
+                amount REAL NOT NULL,
+                created_at TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_users_registered ON users(registered_at);
             CREATE INDEX IF NOT EXISTS idx_users_token ON users(link_token);
+            CREATE INDEX IF NOT EXISTS idx_users_referral ON users(referral_user_id);
+            CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
+            CREATE INDEX IF NOT EXISTS idx_ref_rewards_referrer ON referral_rewards(referrer_id);
             """)
 
             async with db.execute("PRAGMA table_info(users)") as cur:
                 user_cols = {r["name"] for r in await cur.fetchall()}
             if "balance" not in user_cols:
-                await db.execute("ALTER TABLE users ADD COLUMN balance INTEGER NOT NULL DEFAULT 0")
+                await db.execute("ALTER TABLE users ADD COLUMN balance REAL NOT NULL DEFAULT 0")
 
             async with db.execute("PRAGMA table_info(messages)") as cur:
                 msg_cols = {r["name"] for r in await cur.fetchall()}
@@ -86,6 +115,8 @@ class Database:
                     await db.execute(f"ALTER TABLE messages ADD COLUMN {col_name} {col_def}")
 
             await db.commit()
+
+    # --- Пользователи ---
 
     async def unique_token(self, db, length: int = 5) -> str:
         alphabet = string.ascii_letters + string.digits
@@ -132,6 +163,17 @@ class Database:
         async with self.connect() as db:
             return await self.one(db, "SELECT * FROM users WHERE user_id=?", (uid,))
 
+    async def get_user_by_username(self, username: str):
+        clean = username.lstrip("@").strip()
+        if not clean:
+            return None
+        async with self.connect() as db:
+            return await self.one(
+                db,
+                "SELECT * FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1",
+                (clean,),
+            )
+
     async def get_user_by_token(self, token: str):
         if not token:
             return None
@@ -154,6 +196,246 @@ class Database:
             await db.execute("UPDATE users SET link_token=? WHERE user_id=?", (token, uid))
             await db.commit()
             return token
+
+    async def spend_balance(self, uid: int, amount: float) -> bool:
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            row = await self.one(db, "SELECT balance FROM users WHERE user_id=?", (uid,))
+            if not row or float(row["balance"]) < float(amount):
+                return False
+            new_bal = round(float(row["balance"]) - float(amount), 2)
+            await db.execute("UPDATE users SET balance=? WHERE user_id=?", (new_bal, uid))
+            await db.commit()
+            return True
+
+    async def adjust_balance(self, uid: int, mode: str, amount: float) -> tuple[float, float]:
+        """Изменяет баланс пользователя: mode in ('add', 'sub', 'set'). Возвращает (old_bal, new_bal)."""
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            row = await self.one(db, "SELECT balance FROM users WHERE user_id=?", (uid,))
+            if not row:
+                raise ValueError("Пользователь не найден в базе данных.")
+            old_bal = round(float(row["balance"]), 2)
+            amt = float(amount)
+
+            if mode == "add":
+                if amt <= 0:
+                    raise ValueError("Сумма добавления должна быть больше 0.")
+                new_bal = round(old_bal + amt, 2)
+            elif mode == "sub":
+                if amt <= 0:
+                    raise ValueError("Сумма списания должна быть больше 0.")
+                new_bal = max(0.0, round(old_bal - amt, 2))
+            elif mode == "set":
+                if amt < 0:
+                    raise ValueError("Баланс не может быть отрицательным.")
+                new_bal = round(amt, 2)
+            else:
+                raise ValueError("Неизвестный режим изменения баланса.")
+
+            await db.execute("UPDATE users SET balance=? WHERE user_id=?", (new_bal, uid))
+            await db.commit()
+            return old_bal, new_bal
+
+    # --- Реферальная система (3 уровня) ---
+
+    async def apply_referral_rewards(
+        self,
+        order_id: int,
+        buyer_id: int,
+        price: float,
+        referral_enabled: bool,
+        levels_cfg: dict,
+    ) -> list[dict]:
+        if not referral_enabled or price <= 0:
+            return []
+
+        payouts = []
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            existing = await self.one(db, "SELECT 1 FROM referral_rewards WHERE order_id=?", (order_id,))
+            if existing:
+                return []
+
+            visited = {buyer_id}
+            current_uid = buyer_id
+
+            for level in (1, 2, 3):
+                row = await self.one(db, "SELECT referral_user_id FROM users WHERE user_id=?", (current_uid,))
+                if not row or not row["referral_user_id"]:
+                    break
+                ref_id = row["referral_user_id"]
+                if ref_id in visited:
+                    break
+                visited.add(ref_id)
+                current_uid = ref_id
+
+                lvl_info = levels_cfg.get(str(level), {})
+                if not lvl_info.get("enabled", False):
+                    continue
+                percent = float(lvl_info.get("percent", 0))
+                if percent <= 0:
+                    continue
+
+                reward = round(float(price) * percent / 100.0, 2)
+                if reward <= 0:
+                    continue
+
+                await db.execute(
+                    "UPDATE users SET balance = ROUND(balance + ?, 2) WHERE user_id=?",
+                    (reward, ref_id),
+                )
+                await db.execute("""
+                    INSERT INTO referral_rewards (order_id, buyer_id, referrer_id, level, percent, amount, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (order_id, buyer_id, ref_id, level, percent, reward, now_iso()))
+
+                payouts.append({
+                    "referrer_id": ref_id,
+                    "level": level,
+                    "percent": percent,
+                    "amount": reward,
+                })
+
+            await db.commit()
+        return payouts
+
+    async def get_referral_stats(self, uid: int) -> dict:
+        async with self.connect() as db:
+            r1 = await self.one(db, "SELECT COUNT(*) AS c FROM users WHERE referral_user_id=?", (uid,))
+            r2 = await self.one(db, """
+                SELECT COUNT(*) AS c FROM users
+                WHERE referral_user_id IN (SELECT user_id FROM users WHERE referral_user_id=?)
+            """, (uid,))
+            r3 = await self.one(db, """
+                SELECT COUNT(*) AS c FROM users
+                WHERE referral_user_id IN (
+                    SELECT user_id FROM users
+                    WHERE referral_user_id IN (SELECT user_id FROM users WHERE referral_user_id=?)
+                )
+            """, (uid,))
+            earned = await self.one(db, """
+                SELECT
+                    COALESCE(SUM(amount), 0) AS total_earned,
+                    COALESCE(SUM(CASE WHEN level=1 THEN amount ELSE 0 END), 0) AS e1,
+                    COALESCE(SUM(CASE WHEN level=2 THEN amount ELSE 0 END), 0) AS e2,
+                    COALESCE(SUM(CASE WHEN level=3 THEN amount ELSE 0 END), 0) AS e3
+                FROM referral_rewards WHERE referrer_id=?
+            """, (uid,))
+            return {
+                "l1_count": r1["c"] if r1 else 0,
+                "l2_count": r2["c"] if r2 else 0,
+                "l3_count": r3["c"] if r3 else 0,
+                "total_earned": round(float(earned["total_earned"]), 2) if earned else 0.0,
+                "l1_earned": round(float(earned["e1"]), 2) if earned else 0.0,
+                "l2_earned": round(float(earned["e2"]), 2) if earned else 0.0,
+                "l3_earned": round(float(earned["e3"]), 2) if earned else 0.0,
+            }
+
+    # --- Заказы и оплата Premium ---
+
+    async def create_order(
+        self,
+        user_id: int,
+        days: int,
+        price: float,
+        method: str,
+        status: str = "pending",
+        invoice_id: int = None,
+        pay_url: str = None,
+        receipt_file_id: str = None,
+        receipt_type: str = None,
+        comment: str = None,
+    ) -> int:
+        paid_at = now_iso() if status == "paid" else None
+        async with self.connect() as db:
+            cur = await db.execute("""
+                INSERT INTO orders (
+                    user_id, days, price, method, status,
+                    invoice_id, pay_url, receipt_file_id, receipt_type,
+                    comment, created_at, paid_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                user_id, days, price, method, status,
+                invoice_id, pay_url, receipt_file_id, receipt_type,
+                comment, now_iso(), paid_at,
+            ))
+            oid = cur.lastrowid
+            await cur.close()
+            await db.commit()
+            return oid
+
+    async def get_order(self, order_id: int):
+        async with self.connect() as db:
+            return await self.one(db, "SELECT * FROM orders WHERE id=?", (order_id,))
+
+    async def mark_order_paid(self, order_id: int, handled_by: int = None) -> bool:
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            row = await self.one(db, "SELECT status FROM orders WHERE id=?", (order_id,))
+            if not row or row["status"] != "pending":
+                return False
+            await db.execute(
+                "UPDATE orders SET status='paid', handled_by=?, paid_at=? WHERE id=?",
+                (handled_by, now_iso(), order_id),
+            )
+            await db.commit()
+            return True
+
+    async def mark_order_status(self, order_id: int, new_status: str, handled_by: int = None) -> bool:
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            row = await self.one(db, "SELECT status FROM orders WHERE id=?", (order_id,))
+            if not row or row["status"] != "pending":
+                return False
+            await db.execute(
+                "UPDATE orders SET status=?, handled_by=? WHERE id=?",
+                (new_status, handled_by, order_id),
+            )
+            await db.commit()
+            return True
+
+    async def payment_stats(self) -> dict:
+        now = datetime.now(timezone.utc)
+        t_today = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+        t_week = (now - timedelta(days=7)).isoformat(timespec="seconds")
+        t_month = (now - timedelta(days=30)).isoformat(timespec="seconds")
+        async with self.connect() as db:
+            row = await self.one(db, """
+                SELECT
+                    COUNT(*) AS paid_count,
+                    COALESCE(SUM(price), 0) AS paid_sum,
+                    COALESCE(SUM(CASE WHEN COALESCE(paid_at, created_at) >= ? THEN 1 ELSE 0 END), 0) AS today_count,
+                    COALESCE(SUM(CASE WHEN COALESCE(paid_at, created_at) >= ? THEN price ELSE 0 END), 0) AS today_sum,
+                    COALESCE(SUM(CASE WHEN COALESCE(paid_at, created_at) >= ? THEN 1 ELSE 0 END), 0) AS week_count,
+                    COALESCE(SUM(CASE WHEN COALESCE(paid_at, created_at) >= ? THEN price ELSE 0 END), 0) AS week_sum,
+                    COALESCE(SUM(CASE WHEN COALESCE(paid_at, created_at) >= ? THEN 1 ELSE 0 END), 0) AS month_count,
+                    COALESCE(SUM(CASE WHEN COALESCE(paid_at, created_at) >= ? THEN price ELSE 0 END), 0) AS month_sum,
+                    COALESCE(SUM(CASE WHEN method='manual' THEN 1 ELSE 0 END), 0) AS manual_count,
+                    COALESCE(SUM(CASE WHEN method='manual' THEN price ELSE 0 END), 0) AS manual_sum,
+                    COALESCE(SUM(CASE WHEN method='cryptobot' THEN 1 ELSE 0 END), 0) AS crypto_count,
+                    COALESCE(SUM(CASE WHEN method='cryptobot' THEN price ELSE 0 END), 0) AS crypto_sum,
+                    COALESCE(SUM(CASE WHEN method='balance' THEN 1 ELSE 0 END), 0) AS balance_count,
+                    COALESCE(SUM(CASE WHEN method='balance' THEN price ELSE 0 END), 0) AS balance_sum
+                FROM orders
+                WHERE status='paid'
+            """, (t_today, t_today, t_week, t_week, t_month, t_month))
+            pending_row = await self.one(db, """
+                SELECT
+                    COALESCE(SUM(CASE WHEN status='pending' AND method='manual' THEN 1 ELSE 0 END), 0) AS pending_manual,
+                    COALESCE(SUM(CASE WHEN status='pending' AND method='cryptobot' THEN 1 ELSE 0 END), 0) AS pending_crypto,
+                    COALESCE(SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END), 0) AS rejected_count
+                FROM orders
+            """)
+            ref_row = await self.one(db, "SELECT COALESCE(SUM(amount), 0) AS ref_sum FROM referral_rewards")
+            res = dict(row) if row else {}
+            if pending_row:
+                res.update(dict(pending_row))
+            res["ref_sum"] = round(float(ref_row["ref_sum"]), 2) if ref_row else 0.0
+            return res
+
+    # --- Сообщения (вопросы) ---
 
     async def add_delivered_question(
         self,
@@ -205,10 +487,7 @@ class Database:
 
     async def mark_deleted(self, qid: int):
         async with self.connect() as db:
-            await db.execute(
-                "UPDATE messages SET is_deleted=1 WHERE id=?",
-                (qid,),
-            )
+            await db.execute("UPDATE messages SET is_deleted=1 WHERE id=?", (qid,))
             await db.commit()
 
     async def mark_restored(self, qid: int, question_message_id: int, notice_message_id: int = None):
@@ -222,6 +501,8 @@ class Database:
     async def get_message(self, qid: int):
         async with self.connect() as db:
             return await self.one(db, "SELECT * FROM messages WHERE id=?", (qid,))
+
+    # --- Premium и статистика ---
 
     async def get_premium_info(self, uid: int):
         async with self.connect() as db:
