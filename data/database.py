@@ -63,6 +63,16 @@ class Database:
                 is_deleted INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS pending_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender_id INTEGER NOT NULL,
+                recipient_id INTEGER NOT NULL,
+                sender_message_id INTEGER,
+                content_type TEXT,
+                text_content TEXT,
+                file_id TEXT,
+                created_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS orders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -71,6 +81,7 @@ class Database:
                 method TEXT NOT NULL,
                 status TEXT NOT NULL,
                 invoice_id INTEGER,
+                external_id TEXT,
                 pay_url TEXT,
                 receipt_file_id TEXT,
                 receipt_type TEXT,
@@ -92,6 +103,7 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_users_registered ON users(registered_at);
             CREATE INDEX IF NOT EXISTS idx_users_token ON users(link_token);
             CREATE INDEX IF NOT EXISTS idx_users_referral ON users(referral_user_id);
+            CREATE INDEX IF NOT EXISTS idx_pending_recipient ON pending_messages(recipient_id);
             CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
             CREATE INDEX IF NOT EXISTS idx_ref_rewards_referrer ON referral_rewards(referrer_id);
             """)
@@ -113,6 +125,11 @@ class Database:
             ):
                 if col_name not in msg_cols:
                     await db.execute(f"ALTER TABLE messages ADD COLUMN {col_name} {col_def}")
+
+            async with db.execute("PRAGMA table_info(orders)") as cur:
+                order_cols = {r["name"] for r in await cur.fetchall()}
+            if "external_id" not in order_cols:
+                await db.execute("ALTER TABLE orders ADD COLUMN external_id TEXT")
 
             await db.commit()
 
@@ -209,7 +226,6 @@ class Database:
             return True
 
     async def adjust_balance(self, uid: int, mode: str, amount: float) -> tuple[float, float]:
-        """Изменяет баланс пользователя: mode in ('add', 'sub', 'set'). Возвращает (old_bal, new_bal)."""
         async with self.connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             row = await self.one(db, "SELECT balance FROM users WHERE user_id=?", (uid,))
@@ -236,6 +252,51 @@ class Database:
             await db.execute("UPDATE users SET balance=? WHERE user_id=?", (new_bal, uid))
             await db.commit()
             return old_bal, new_bal
+
+    # --- Отложенные сообщения (для незарегистрированных пользователей) ---
+
+    async def add_pending_message(
+        self,
+        sender_id: int,
+        recipient_id: int,
+        sender_message_id: int,
+        content_type: str,
+        text_content: str | None,
+        file_id: str | None,
+    ) -> int:
+        async with self.connect() as db:
+            cur = await db.execute("""
+                INSERT INTO pending_messages (
+                    sender_id, recipient_id, sender_message_id,
+                    content_type, text_content, file_id, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (sender_id, recipient_id, sender_message_id, content_type, text_content, file_id, now_iso()))
+            pid = cur.lastrowid
+            await cur.close()
+            await db.commit()
+            return pid
+
+    async def update_pending_sender_message_id(self, pid: int, sender_message_id: int):
+        async with self.connect() as db:
+            await db.execute(
+                "UPDATE pending_messages SET sender_message_id=? WHERE id=?",
+                (sender_message_id, pid),
+            )
+            await db.commit()
+
+    async def get_pending_messages(self, recipient_id: int):
+        async with self.connect() as db:
+            async with db.execute(
+                "SELECT * FROM pending_messages WHERE recipient_id=? ORDER BY id ASC",
+                (recipient_id,),
+            ) as cur:
+                return await cur.fetchall()
+
+    async def delete_pending_message(self, pid: int):
+        async with self.connect() as db:
+            await db.execute("DELETE FROM pending_messages WHERE id=?", (pid,))
+            await db.commit()
 
     # --- Реферальная система (3 уровня) ---
 
@@ -342,6 +403,7 @@ class Database:
         method: str,
         status: str = "pending",
         invoice_id: int = None,
+        external_id: str = None,
         pay_url: str = None,
         receipt_file_id: str = None,
         receipt_type: str = None,
@@ -352,13 +414,13 @@ class Database:
             cur = await db.execute("""
                 INSERT INTO orders (
                     user_id, days, price, method, status,
-                    invoice_id, pay_url, receipt_file_id, receipt_type,
+                    invoice_id, external_id, pay_url, receipt_file_id, receipt_type,
                     comment, created_at, paid_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 user_id, days, price, method, status,
-                invoice_id, pay_url, receipt_file_id, receipt_type,
+                invoice_id, external_id, pay_url, receipt_file_id, receipt_type,
                 comment, now_iso(), paid_at,
             ))
             oid = cur.lastrowid
@@ -416,6 +478,8 @@ class Database:
                     COALESCE(SUM(CASE WHEN method='manual' THEN price ELSE 0 END), 0) AS manual_sum,
                     COALESCE(SUM(CASE WHEN method='cryptobot' THEN 1 ELSE 0 END), 0) AS crypto_count,
                     COALESCE(SUM(CASE WHEN method='cryptobot' THEN price ELSE 0 END), 0) AS crypto_sum,
+                    COALESCE(SUM(CASE WHEN method='yookassa' THEN 1 ELSE 0 END), 0) AS yk_count,
+                    COALESCE(SUM(CASE WHEN method='yookassa' THEN price ELSE 0 END), 0) AS yk_sum,
                     COALESCE(SUM(CASE WHEN method='balance' THEN 1 ELSE 0 END), 0) AS balance_count,
                     COALESCE(SUM(CASE WHEN method='balance' THEN price ELSE 0 END), 0) AS balance_sum
                 FROM orders
@@ -425,6 +489,7 @@ class Database:
                 SELECT
                     COALESCE(SUM(CASE WHEN status='pending' AND method='manual' THEN 1 ELSE 0 END), 0) AS pending_manual,
                     COALESCE(SUM(CASE WHEN status='pending' AND method='cryptobot' THEN 1 ELSE 0 END), 0) AS pending_crypto,
+                    COALESCE(SUM(CASE WHEN status='pending' AND method='yookassa' THEN 1 ELSE 0 END), 0) AS pending_yk,
                     COALESCE(SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END), 0) AS rejected_count
                 FROM orders
             """)
