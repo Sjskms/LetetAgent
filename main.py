@@ -9,6 +9,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from config import BOT_TOKEN, DB_PATH
 from data.database import Database
 from handlers import admin, user
+from Payment import router as payment_router
 
 
 async def main():
@@ -27,6 +28,7 @@ async def main():
     dp["db"] = db
 
     dp.include_router(admin.router)
+    dp.include_router(payment_router)
     dp.include_router(user.router)
 
     await dp.start_polling(bot)

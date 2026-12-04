@@ -11,10 +11,15 @@ from dotenv import load_dotenv
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+
 DB_PATH = os.getenv("DB_PATH", "data/db.db")
 BOT_CONFIG_PATH = os.getenv("BOT_CONFIG_PATH", "data/bot_config.json")
 PAYMENT_CONFIG_PATH = os.getenv("PAYMENT_CONFIG_PATH", "data/payment.json")
+
 ENV_CRYPTOBOT_TOKEN = os.getenv("CRYPTOBOT_TOKEN", "") or os.getenv("CRYPTO_PAY_TOKEN", "")
+
+ENV_YOOKASSA_SHOP_ID = os.getenv("YOOKASSA_SHOP_ID", "")
+ENV_YOOKASSA_SECRET_KEY = os.getenv("YOOKASSA_SECRET_KEY", "")
 
 ADMIN_IDS = {
     int(value.strip())
@@ -44,6 +49,7 @@ DEFAULT_BOT_CONFIG: dict[str, Any] = {
             "new_reply": True,
             "payment_manual": True,
             "payment_cryptobot": True,
+            "payment_yookassa": True,
         },
     },
 }
@@ -68,6 +74,11 @@ DEFAULT_PAYMENT_CONFIG: dict[str, Any] = {
         "enabled": False,
         "api_token": ENV_CRYPTOBOT_TOKEN,
         "testnet": False,
+    },
+    "yookassa": {
+        "enabled": False,
+        "shop_id": ENV_YOOKASSA_SHOP_ID,
+        "secret_key": ENV_YOOKASSA_SECRET_KEY,
     },
 }
 
@@ -247,9 +258,23 @@ class PaymentConfig(JsonConfigBase):
             self._write_sync(data)
             return data
 
+    async def update_yookassa(self, **kwargs) -> dict[str, Any]:
+        async with self._lock:
+            data = self._read_sync()
+            yk = data.setdefault("yookassa", copy.deepcopy(DEFAULT_PAYMENT_CONFIG["yookassa"]))
+            yk.update(kwargs)
+            self._write_sync(data)
+            return data
+
     def get_cryptobot_token(self) -> str:
         cb = self.get("cryptobot", {})
         return (cb.get("api_token") or ENV_CRYPTOBOT_TOKEN or "").strip()
+
+    def get_yookassa_creds(self) -> tuple[str, str]:
+        yk = self.get("yookassa", {})
+        shop_id = (yk.get("shop_id") or ENV_YOOKASSA_SHOP_ID or "").strip()
+        secret_key = (yk.get("secret_key") or ENV_YOOKASSA_SECRET_KEY or "").strip()
+        return shop_id, secret_key
 
 
 bot_config = BotConfig(BOT_CONFIG_PATH)
