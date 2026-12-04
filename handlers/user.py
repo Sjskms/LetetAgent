@@ -3,7 +3,6 @@ import logging
 import re
 from datetime import datetime, timezone
 from urllib.parse import quote
-import aiohttp
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
@@ -14,16 +13,29 @@ from aiogram.types import (
     CopyTextButton,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
+    KeyboardButtonRequestUsers,
     Message,
+    MessageOriginChannel,
+    MessageOriginChat,
+    MessageOriginHiddenUser,
+    MessageOriginUser,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
 
-from config import ADMIN_IDS, bot_config, payment_config
+from config import ADMIN_IDS, bot_config
 from data.database import Database
+from Payment.common import fmt_price, format_user_label, log_event, short_preview
 
 router = Router()
 logger = logging.getLogger(__name__)
 AUTHOR_MARKER = "\n\n👤 Автор вопроса:"
 MAX_CAPTION_LEN = 1024
+
+
+class SendMsgState(StatesGroup):
+    waiting_recipient = State()
 
 
 class AskState(StatesGroup):
@@ -36,122 +48,6 @@ class ReplyState(StatesGroup):
 
 class ChangeLinkState(StatesGroup):
     custom_token = State()
-
-
-class BuyPremiumState(StatesGroup):
-    waiting_receipt = State()
-
-
-def fmt_price(value: float | int) -> str:
-    val = float(value)
-    if val.is_integer():
-        return str(int(val))
-    return f"{val:.2f}".rstrip("0").rstrip(".")
-
-
-def format_user_label(user_id: int, full_name: str | None = None, username: str | None = None) -> str:
-    name = html.escape(full_name or "Пользователь")
-    uname = f" (@{html.escape(username)})" if username else ""
-    return f"{name}{uname} [<code>{user_id}</code>]"
-
-
-def short_preview(text: str | None, limit: int = 400) -> str:
-    if not text:
-        return ""
-    clean = text.strip()
-    if len(clean) > limit:
-        clean = clean[:limit] + "..."
-    return html.escape(clean)
-
-
-async def log_event(bot, event_key: str, text: str):
-    """Отправляет лог события в настроенный чат или в ЛС администраторам, если логирование включено."""
-    log_cfg = bot_config.get("logging", {})
-    if not log_cfg.get("enabled", False):
-        return
-    if not log_cfg.get("events", {}).get(event_key, True):
-        return
-
-    chat_id = log_cfg.get("chat_id")
-    targets = [chat_id] if chat_id else list(ADMIN_IDS)
-
-    for target in targets:
-        try:
-            await bot.send_message(target, text, parse_mode="HTML", disable_web_page_preview=True)
-        except Exception as e:
-            logger.warning("Не удалось отправить лог (%s) в %s: %s", event_key, target, e)
-
-
-def cryptobot_base_url(testnet: bool) -> str:
-    return "https://testnet-pay.crypt.bot/api" if testnet else "https://pay.crypt.bot/api"
-
-
-async def cryptobot_create_invoice(amount_rub: float, description: str, payload: str) -> tuple[dict | None, str | None]:
-    token = payment_config.get_cryptobot_token()
-    if not token:
-        return None, "CryptoBot API токен не настроен."
-    cb_cfg = payment_config.get("cryptobot", {})
-    url = f"{cryptobot_base_url(bool(cb_cfg.get('testnet', False)))}/createInvoice"
-    headers = {"Crypto-Pay-API-Token": token}
-    body = {
-        "currency_type": "fiat",
-        "fiat": "RUB",
-        "amount": str(fmt_price(amount_rub)),
-        "description": description[:1024],
-        "payload": payload,
-        "expires_in": 3600,
-    }
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-            async with session.post(url, headers=headers, json=body) as resp:
-                data = await resp.json()
-        if data.get("ok") and data.get("result"):
-            return data["result"], None
-        err = data.get("error", {}).get("name") if isinstance(data.get("error"), dict) else str(data)
-        return None, f"Ошибка CryptoBot: {err}"
-    except Exception as e:
-        logger.warning("CryptoBot createInvoice error: %s", e)
-        return None, "Не удалось связаться с сервером CryptoBot."
-
-
-async def cryptobot_get_invoice(invoice_id: int) -> tuple[dict | None, str | None]:
-    token = payment_config.get_cryptobot_token()
-    if not token:
-        return None, "CryptoBot API токен не настроен."
-    cb_cfg = payment_config.get("cryptobot", {})
-    url = f"{cryptobot_base_url(bool(cb_cfg.get('testnet', False)))}/getInvoices"
-    headers = {"Crypto-Pay-API-Token": token}
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-            async with session.get(url, headers=headers, params={"invoice_ids": str(invoice_id)}) as resp:
-                data = await resp.json()
-        if data.get("ok"):
-            items = data.get("result", {}).get("items", [])
-            if items:
-                return items[0], None
-            return None, "Счёт не найден в CryptoBot."
-        err = data.get("error", {}).get("name") if isinstance(data.get("error"), dict) else str(data)
-        return None, f"Ошибка CryptoBot: {err}"
-    except Exception as e:
-        logger.warning("CryptoBot getInvoices error: %s", e)
-        return None, "Не удалось проверить статус оплаты в CryptoBot."
-
-
-async def process_referral_payouts(bot, db: Database, order_id: int, buyer_id: int, price: float):
-    enabled = bool(bot_config.get("referral_enabled", True))
-    levels = bot_config.get("referral_levels", {})
-    payouts = await db.apply_referral_rewards(order_id, buyer_id, price, enabled, levels)
-    for p in payouts:
-        try:
-            await bot.send_message(
-                p["referrer_id"],
-                f"💸 <b>Реферальное начисление!</b>\n\n"
-                f"Реферал {p['level']}-го уровня приобрёл Premium.\n"
-                f"Вам начислено <b>+{fmt_price(p['amount'])} ₽</b> ({fmt_price(p['percent'])}%) на баланс!",
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
 
 
 def supports_caption(message: Message) -> bool:
@@ -231,6 +127,7 @@ def main_kb(link: str):
     share_text = "Задай мне анонимный вопрос! Отвечу честно 👇"
     share_url = f"https://t.me/share/url?url={quote(link)}&text={quote(share_text)}"
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💌 Отправить сообщение", callback_data="send_msg")],
         [InlineKeyboardButton(text="🔗 Скопировать ссылку", copy_text=CopyTextButton(text=link))],
         [InlineKeyboardButton(text="📤 Поделиться ссылкой", url=share_url)],
         [InlineKeyboardButton(text="❓ Как получить вопросы?", callback_data="how")],
@@ -238,6 +135,28 @@ def main_kb(link: str):
         [InlineKeyboardButton(text="👤 Профиль", callback_data="profile")],
         [InlineKeyboardButton(text="✏️ Изменить ссылку", callback_data="change_link")],
     ])
+
+
+def select_recipient_reply_kb():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(
+                    text="Выбрать пользователя",
+                    request_users=KeyboardButtonRequestUsers(
+                        request_id=1,
+                        user_is_bot=False,
+                        max_quantity=1,
+                        request_name=True,
+                        request_username=True,
+                    ),
+                )
+            ],
+            [KeyboardButton(text="Отмена")],
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
 
 
 def home_kb():
@@ -373,6 +292,94 @@ async def send_stored_question_to_recipient(
     return sent.message_id, notice_id
 
 
+async def deliver_pending_messages(bot, db: Database, recipient_id: int):
+    """Отправляет пользователю все отложенные анонимные сообщения при его первом /start."""
+    pending = await db.get_pending_messages(recipient_id)
+    if not pending:
+        return
+
+    for item in pending:
+        try:
+            q_mid, notice_mid = await send_stored_question_to_recipient(
+                bot,
+                recipient_id,
+                item["content_type"] or "text",
+                item["text_content"],
+                item["file_id"],
+                qid=None,
+            )
+            qid = await db.add_delivered_question(
+                sender_id=item["sender_id"],
+                recipient_id=recipient_id,
+                sender_message_id=item["sender_message_id"] or 0,
+                question_message_id=q_mid,
+                notice_message_id=notice_mid,
+                content_type=item["content_type"],
+                text_content=item["text_content"],
+                file_id=item["file_id"],
+            )
+            await bot.edit_message_reply_markup(
+                chat_id=recipient_id,
+                message_id=q_mid,
+                reply_markup=question_kb(qid),
+            )
+            await db.delete_pending_message(item["id"])
+        except Exception as e:
+            logger.warning("Ошибка доставки отложенного сообщения #%s для %s: %s", item["id"], recipient_id, e)
+
+
+async def send_sender_confirmation(
+    message: Message,
+    snd_html: str,
+    snd_plain: str,
+    del_markup: InlineKeyboardMarkup | None = None,
+) -> int:
+    if message.text:
+        confirm = await message.answer(
+            f"{snd_html}\n\n{html.escape(message.text)}",
+            parse_mode="HTML",
+            reply_markup=del_markup,
+        )
+        return confirm.message_id
+    if supports_caption(message):
+        sender_caption = build_labeled_caption(snd_plain, snd_html, message.caption)
+        if sender_caption is not None:
+            confirm = await message.bot.copy_message(
+                chat_id=message.chat.id,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id,
+                caption=sender_caption,
+                parse_mode="HTML",
+                reply_markup=del_markup,
+            )
+            return confirm.message_id
+        media_copy = await message.bot.copy_message(
+            chat_id=message.chat.id,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+        )
+        confirm = await message.answer(
+            f"{snd_html}\n\n<i>Медиасообщение с текстом отправлено.</i>",
+            parse_mode="HTML",
+            reply_to_message_id=media_copy.message_id,
+            reply_markup=del_markup,
+        )
+        return confirm.message_id
+
+    media_copy = await message.bot.copy_message(
+        chat_id=message.chat.id,
+        from_chat_id=message.chat.id,
+        message_id=message.message_id,
+    )
+    confirm = await message.answer(
+        snd_html,
+        parse_mode="HTML",
+        reply_to_message_id=media_copy.message_id,
+        reply_markup=del_markup,
+    )
+    return confirm.message_id
+
+
 async def render_home(message: Message, db: Database, user_id: int, edit: bool = False):
     created, _ = await db.get_or_create_user(
         user_id,
@@ -421,7 +428,7 @@ async def cb_home(call: CallbackQuery, db: Database, state: FSMContext):
 @router.message(Command("cancel"))
 async def cancel(message: Message, state: FSMContext, db: Database):
     await state.clear()
-    await message.answer("Действие отменено.")
+    await message.answer("Действие отменено.", reply_markup=ReplyKeyboardRemove())
     await render_home(message, db, message.from_user.id)
 
 
@@ -451,6 +458,9 @@ async def start(message: Message, state: FSMContext, db: Database):
             f"Пользователь: {format_user_label(message.from_user.id, message.from_user.full_name, message.from_user.username)}"
             f"{ref_line}",
         )
+
+    # Доставляем накопившиеся отложенные анонимные сообщения (если есть).
+    await deliver_pending_messages(message.bot, db, message.from_user.id)
 
     if token:
         target = await db.get_user_by_token(token)
@@ -484,416 +494,144 @@ async def start(message: Message, state: FSMContext, db: Database):
     await render_home(message, db, message.from_user.id)
 
 
-# --- Покупка Premium ---
+# --- Выбор получателя по контакту или пересланному сообщению ---
 
-@router.callback_query(F.data == "buy_premium")
-async def buy_premium_menu(call: CallbackQuery, state: FSMContext):
-    await state.clear()
-    manual_on = bool(payment_config.get("manual", {}).get("enabled", False))
-    crypto_on = bool(payment_config.get("cryptobot", {}).get("enabled", False)) and bool(payment_config.get_cryptobot_token())
-    positions = payment_config.get_positions()
-
-    if not positions:
-        await call.answer("Тарифы временно не настроены.", show_alert=True)
-        return
-    if not manual_on and not crypto_on:
-        await call.answer("Способы оплаты временно отключены администратором.", show_alert=True)
-        return
-
-    rows = []
-    for pos in positions:
-        rows.append([
-            InlineKeyboardButton(
-                text=f"⭐ {pos['days']} дн. — {fmt_price(pos['price'])} ₽",
-                callback_data=f"buy_pos:{pos['id']}",
-            )
-        ])
-    rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data="home")])
-
-    text = (
-        "⭐ <b>Покупка Premium</b>\n\n"
-        "<b>Преимущества Premium:</b>\n"
-        "• Возможность узнавать автора вопроса (🕵 Кто это?)\n"
-        "• Восстановление удалённых отправителем вопросов (♻️)\n"
-        "• Удаление отправленных вопросов (при соответствующей настройке)\n\n"
-        "Выберите подходящий тариф:"
-    )
-    try:
-        await call.message.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-    except Exception:
-        await call.message.answer(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-    await call.answer()
-
-
-@router.callback_query(F.data.startswith("buy_pos:"))
-async def buy_choose_method(call: CallbackQuery, db: Database, state: FSMContext):
-    await state.clear()
-    pos_id = call.data.split(":", 1)[1]
-    pos = payment_config.get_position(pos_id)
-    if not pos:
-        await call.answer("Этот тариф больше недоступен.", show_alert=True)
-        return
-
-    user = await db.get_user(call.from_user.id)
-    balance = float(user["balance"]) if user else 0.0
-    manual_on = bool(payment_config.get("manual", {}).get("enabled", False))
-    crypto_on = bool(payment_config.get("cryptobot", {}).get("enabled", False)) and bool(payment_config.get_cryptobot_token())
-
-    rows = []
-    if manual_on:
-        rows.append([InlineKeyboardButton(text="💳 Перевод на карту (ручная проверка)", callback_data=f"pay_manual:{pos_id}")])
-    if crypto_on:
-        rows.append([InlineKeyboardButton(text="💎 Оплатить через CryptoBot", callback_data=f"pay_crypto:{pos_id}")])
-    if balance >= float(pos["price"]):
-        rows.append([InlineKeyboardButton(
-            text=f"💰 Оплатить с баланса ({fmt_price(balance)} ₽)",
-            callback_data=f"pay_balance:{pos_id}",
-        )])
-    rows.append([InlineKeyboardButton(text="◀️ К тарифам", callback_data="buy_premium")])
-
-    if len(rows) == 1:
-        await call.answer("Нет доступных способов оплаты.", show_alert=True)
-        return
-
-    text = (
-        f"⭐ <b>Оформление Premium</b>\n\n"
-        f"Тариф: <b>{pos['days']} дн.</b>\n"
-        f"Стоимость: <b>{fmt_price(pos['price'])} ₽</b>\n\n"
-        "Выберите способ оплаты:"
-    )
-    await call.message.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-    await call.answer()
-
-
-@router.callback_query(F.data.startswith("pay_balance:"))
-async def pay_with_balance(call: CallbackQuery, db: Database):
-    pos_id = call.data.split(":", 1)[1]
-    pos = payment_config.get_position(pos_id)
-    if not pos:
-        await call.answer("Тариф не найден.", show_alert=True)
-        return
-
-    price = float(pos["price"])
-    days = int(pos["days"])
-    if not await db.spend_balance(call.from_user.id, price):
-        await call.answer("Недостаточно средств на балансе.", show_alert=True)
-        return
-
-    oid = await db.create_order(
-        user_id=call.from_user.id,
-        days=days,
-        price=price,
-        method="balance",
-        status="paid",
-    )
-    await db.grant_premium(call.from_user.id, days)
-    await call.message.edit_text(
-        f"🎉 <b>Оплата с баланса прошла успешно!</b>\n\n"
-        f"Заказ #{oid}: Premium активирован на <b>{days} дн.</b> ⭐",
+@router.callback_query(F.data == "send_msg")
+async def send_msg_start(call: CallbackQuery, state: FSMContext):
+    await state.set_state(SendMsgState.waiting_recipient)
+    await call.message.answer(
+        "💌 <b>Отправка анонимного сообщения</b>\n\n"
+        "Выберите получателя одним из способов:\n"
+        "1. Нажмите кнопку <b>«Выбрать пользователя»</b> под строкой ввода.\n"
+        "2. Или <b>перешлите</b> сюда любое сообщение от нужного человека.\n\n"
+        "Для отмены нажмите «Отмена» или введите /cancel.",
         parse_mode="HTML",
-        reply_markup=home_kb(),
-    )
-    await call.answer("Premium активирован!")
-
-
-@router.callback_query(F.data.startswith("pay_manual:"))
-async def pay_manual_details(call: CallbackQuery):
-    pos_id = call.data.split(":", 1)[1]
-    pos = payment_config.get_position(pos_id)
-    manual = payment_config.get("manual", {})
-    if not pos or not manual.get("enabled", False):
-        await call.answer("Ручная оплата недоступна.", show_alert=True)
-        return
-
-    card = html.escape(str(manual.get("card_number", "")))
-    bank = html.escape(str(manual.get("bank_name", "")))
-    name = html.escape(str(manual.get("recipient_name", "")))
-    comment = html.escape(str(manual.get("comment", "")))
-
-    text = (
-        f"💳 <b>Оплата переводом на карту</b>\n\n"
-        f"Тариф: <b>{pos['days']} дн.</b>\n"
-        f"Сумма к оплате: <b>{fmt_price(pos['price'])} ₽</b>\n\n"
-        f"🏦 Банк: <b>{bank}</b>\n"
-        f"💳 Карта: <code>{card}</code>\n"
-        f"👤 Получатель: <b>{name}</b>\n\n"
-        f"<i>{comment}</i>"
-    )
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Я оплатил(а)", callback_data=f"pay_manual_send:{pos_id}")],
-        [InlineKeyboardButton(text="◀️ Назад", callback_data=f"buy_pos:{pos_id}")],
-    ])
-    await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
-    await call.answer()
-
-
-@router.callback_query(F.data.startswith("pay_manual_send:"))
-async def pay_manual_wait_receipt(call: CallbackQuery, state: FSMContext):
-    pos_id = call.data.split(":", 1)[1]
-    pos = payment_config.get_position(pos_id)
-    if not pos or not payment_config.get("manual", {}).get("enabled", False):
-        await call.answer("Способ оплаты недоступен.", show_alert=True)
-        return
-
-    await state.set_state(BuyPremiumState.waiting_receipt)
-    await state.update_data(pos_id=pos_id)
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📨 Отправить без скриншота", callback_data="pay_manual_skip")],
-        [InlineKeyboardButton(text="❌ Отмена", callback_data="buy_premium")],
-    ])
-    await call.message.edit_text(
-        "🧾 <b>Подтверждение перевода</b>\n\n"
-        "Отправьте в этот чат скриншот (фото/документ) чека или текстовое сообщение с данными перевода.\n"
-        "Либо нажмите «Отправить без скриншота».",
-        parse_mode="HTML",
-        reply_markup=kb,
+        reply_markup=select_recipient_reply_kb(),
     )
     await call.answer()
 
 
-async def send_manual_order_to_admins(
-    bot,
-    db: Database,
-    buyer_id: int,
-    buyer_name: str,
-    buyer_username: str | None,
-    pos: dict,
-    receipt_file_id: str | None = None,
-    receipt_type: str | None = None,
-    comment: str | None = None,
-) -> int:
-    oid = await db.create_order(
-        user_id=buyer_id,
-        days=int(pos["days"]),
-        price=float(pos["price"]),
-        method="manual",
-        status="pending",
-        receipt_file_id=receipt_file_id,
-        receipt_type=receipt_type,
-        comment=comment,
-    )
-
-    uname = f"@{html.escape(buyer_username)}" if buyer_username else "без username"
-    caption = (
-        f"💳 <b>Новая заявка на оплату #{oid}</b>\n\n"
-        f"👤 Покупатель: {html.escape(buyer_name or 'Пользователь')} ({uname})\n"
-        f"🆔 ID: <code>{buyer_id}</code>\n"
-        f"⭐ Тариф: <b>{pos['days']} дн.</b>\n"
-        f"💰 Сумма: <b>{fmt_price(pos['price'])} ₽</b>"
-    )
-    if comment:
-        caption += f"\n💬 Комментарий: <i>{html.escape(comment)}</i>"
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"adm_pay_ok:{oid}"),
-        InlineKeyboardButton(text="❌ Отклонить", callback_data=f"adm_pay_no:{oid}"),
-    ]])
-
-    for adm_id in ADMIN_IDS:
-        try:
-            if receipt_type == "photo" and receipt_file_id:
-                await bot.send_photo(adm_id, receipt_file_id, caption=caption, parse_mode="HTML", reply_markup=kb)
-            elif receipt_type == "document" and receipt_file_id:
-                await bot.send_document(adm_id, receipt_file_id, caption=caption, parse_mode="HTML", reply_markup=kb)
-            else:
-                await bot.send_message(adm_id, caption, parse_mode="HTML", reply_markup=kb)
-        except Exception as e:
-            logger.warning("Не удалось отправить заявку #%s админу %s: %s", oid, adm_id, e)
-
-    return oid
-
-
-@router.callback_query(BuyPremiumState.waiting_receipt, F.data == "pay_manual_skip")
-async def pay_manual_skip(call: CallbackQuery, state: FSMContext, db: Database):
-    data = await state.get_data()
-    pos = payment_config.get_position(data.get("pos_id", ""))
-    await state.clear()
-    if not pos:
-        await call.message.edit_text("❌ Тариф больше не актуален.", reply_markup=home_kb())
-        await call.answer()
+@router.message(SendMsgState.waiting_recipient, F.users_shared)
+async def recipient_via_users_shared(message: Message, state: FSMContext, db: Database):
+    shared = message.users_shared
+    if not shared or not shared.users:
+        await message.answer("Не удалось получить пользователя. Попробуйте выбрать ещё раз.")
         return
 
-    oid = await send_manual_order_to_admins(
-        call.bot,
-        db,
-        call.from_user.id,
-        call.from_user.full_name,
-        call.from_user.username,
-        pos,
-    )
-    await call.message.edit_text(
-        f"⏳ <b>Заявка #{oid} отправлена администратору!</b>\n\n"
-        "Ожидайте подтверждения перевода. Как только оплата будет проверена, бот пришлёт уведомление.",
-        parse_mode="HTML",
-        reply_markup=home_kb(),
-    )
-    await call.answer("Заявка отправлена")
+    chosen = shared.users[0]
+    recipient_id = chosen.user_id
 
-
-@router.message(BuyPremiumState.waiting_receipt, ~F.text.startswith("/"))
-async def pay_manual_receipt_received(message: Message, state: FSMContext, db: Database):
-    data = await state.get_data()
-    pos = payment_config.get_position(data.get("pos_id", ""))
-    if not pos:
+    if recipient_id == message.from_user.id:
         await state.clear()
-        await message.answer("❌ Тариф больше не актуален.", reply_markup=home_kb())
+        await message.answer(
+            "❌ Нельзя отправлять анонимные сообщения самому себе!",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        await render_home(message, db, message.from_user.id)
         return
 
-    receipt_file_id = None
-    receipt_type = None
-    comment = None
+    name_parts = [p for p in (chosen.first_name, chosen.last_name) if p]
+    recipient_name = " ".join(name_parts) if name_parts else None
+    recipient_username = chosen.username
 
-    if message.photo:
-        receipt_type = "photo"
-        receipt_file_id = message.photo[-1].file_id
-        comment = message.caption
-    elif message.document:
-        receipt_type = "document"
-        receipt_file_id = message.document.file_id
-        comment = message.caption
-    elif message.text:
-        comment = message.text
-    else:
-        await message.answer("Пожалуйста, отправьте фото, документ или текстовый комментарий (либо нажмите «Отправить без скриншота»).")
-        return
-
-    await state.clear()
-    oid = await send_manual_order_to_admins(
-        message.bot,
-        db,
-        message.from_user.id,
-        message.from_user.full_name,
-        message.from_user.username,
-        pos,
-        receipt_file_id=receipt_file_id,
-        receipt_type=receipt_type,
-        comment=comment,
+    await state.update_data(
+        recipient_id=recipient_id,
+        recipient_name=recipient_name,
+        recipient_username=recipient_username,
     )
+    await state.set_state(AskState.question)
+
+    label = recipient_name or (f"@{recipient_username}" if recipient_username else f"ID {recipient_id}")
     await message.answer(
-        f"⏳ <b>Заявка #{oid} отправлена администратору!</b>\n\n"
-        "Ожидайте подтверждения перевода. Как только оплата будет проверена, бот пришлёт уведомление.",
+        f"✅ Получатель выбран: <b>{html.escape(label)}</b>\n\n"
+        "Напишите ваше анонимное сообщение одним сообщением (текст, фото, видео, голос или стикер).\n"
+        "Для отмены введите /cancel.",
         parse_mode="HTML",
-        reply_markup=home_kb(),
+        reply_markup=ReplyKeyboardRemove(),
     )
 
 
-@router.callback_query(F.data.startswith("pay_crypto:"))
-async def pay_cryptobot_create(call: CallbackQuery, db: Database):
-    pos_id = call.data.split(":", 1)[1]
-    pos = payment_config.get_position(pos_id)
-    if not pos or not payment_config.get("cryptobot", {}).get("enabled", False):
-        await call.answer("Оплата через CryptoBot недоступна.", show_alert=True)
-        return
+@router.message(SendMsgState.waiting_recipient, F.forward_origin)
+async def recipient_via_forward(message: Message, state: FSMContext, db: Database):
+    origin = message.forward_origin
 
-    desc = f"Premium на {pos['days']} дн. (ID {call.from_user.id})"
-    invoice, err = await cryptobot_create_invoice(
-        amount_rub=float(pos["price"]),
-        description=desc,
-        payload=f"u:{call.from_user.id}:p:{pos_id}",
-    )
-    if err or not invoice:
-        await call.answer(err or "Не удалось создать счёт.", show_alert=True)
-        return
-
-    invoice_id = int(invoice["invoice_id"])
-    pay_url = invoice.get("bot_invoice_url") or invoice.get("pay_url")
-    oid = await db.create_order(
-        user_id=call.from_user.id,
-        days=int(pos["days"]),
-        price=float(pos["price"]),
-        method="cryptobot",
-        status="pending",
-        invoice_id=invoice_id,
-        pay_url=pay_url,
-    )
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💎 Оплатить в CryptoBot", url=pay_url)],
-        [InlineKeyboardButton(text="🔄 Проверить оплату", callback_data=f"crypto_check:{oid}")],
-        [InlineKeyboardButton(text="❌ Отмена", callback_data=f"crypto_cancel:{oid}")],
-    ])
-    await call.message.edit_text(
-        f"💎 <b>Счёт #{oid} создан</b>\n\n"
-        f"Тариф: <b>{pos['days']} дн.</b>\n"
-        f"Сумма: <b>{fmt_price(pos['price'])} ₽</b>\n\n"
-        "1. Нажмите «Оплатить в CryptoBot» и завершите оплату.\n"
-        "2. После оплаты нажмите «Проверить оплату».",
-        parse_mode="HTML",
-        reply_markup=kb,
-    )
-    await call.answer()
-
-
-@router.callback_query(F.data.startswith("crypto_check:"))
-async def pay_cryptobot_check(call: CallbackQuery, db: Database):
-    try:
-        oid = int(call.data.split(":", 1)[1])
-    except (IndexError, ValueError):
-        await call.answer("Некорректный заказ.", show_alert=True)
-        return
-
-    order = await db.get_order(oid)
-    if not order or order["user_id"] != call.from_user.id:
-        await call.answer("Заказ не найден.", show_alert=True)
-        return
-    if order["status"] == "paid":
-        await call.message.edit_text("🎉 Этот заказ уже оплачен, Premium активирован!", reply_markup=home_kb())
-        await call.answer()
-        return
-    if order["status"] != "pending":
-        await call.answer("Этот счёт больше не активен.", show_alert=True)
-        return
-
-    invoice, err = await cryptobot_get_invoice(int(order["invoice_id"]))
-    if err or not invoice:
-        await call.answer(err or "Ошибка проверки.", show_alert=True)
-        return
-
-    inv_status = invoice.get("status")
-    if inv_status == "paid":
-        if await db.mark_order_paid(oid):
-            await db.grant_premium(call.from_user.id, int(order["days"]))
-            await process_referral_payouts(call.bot, db, oid, call.from_user.id, float(order["price"]))
-            await log_event(
-                call.bot,
-                "payment_cryptobot",
-                f"💎 <b>Новый платёж CryptoBot #{oid}</b>\n"
-                f"Покупатель: {format_user_label(call.from_user.id, call.from_user.full_name, call.from_user.username)}\n"
-                f"Тариф: <b>{order['days']} дн.</b>\n"
-                f"Сумма: <b>{fmt_price(order['price'])} ₽</b>\n"
-                f"Invoice ID: <code>{order['invoice_id']}</code>",
-            )
-        await call.message.edit_text(
-            f"🎉 <b>Оплата через CryptoBot подтверждена!</b>\n\n"
-            f"Premium активирован на <b>{order['days']} дн.</b> ⭐",
+    if isinstance(origin, MessageOriginHiddenUser):
+        await message.answer(
+            "🔒 Профиль этого пользователя скрыт настройками приватности Telegram, поэтому его ID недоступен при пересылке.\n\n"
+            "Пожалуйста, воспользуйтесь кнопкой <b>«Выбрать пользователя»</b> под строкой ввода.",
             parse_mode="HTML",
-            reply_markup=home_kb(),
+            reply_markup=select_recipient_reply_kb(),
         )
-        await call.answer("Оплата подтверждена!")
-    elif inv_status == "expired":
-        await db.mark_order_status(oid, "expired")
-        await call.message.edit_text(
-            "⌛ Срок действия счёта истёк. Попробуйте оформить заказ заново.",
-            reply_markup=home_kb(),
-        )
-        await call.answer("Счёт истёк", show_alert=True)
-    else:
-        await call.answer("⏳ Оплата ещё не поступила. Оплатите счёт и повторите проверку.", show_alert=True)
-
-
-@router.callback_query(F.data.startswith("crypto_cancel:"))
-async def pay_cryptobot_cancel(call: CallbackQuery, db: Database):
-    try:
-        oid = int(call.data.split(":", 1)[1])
-    except (IndexError, ValueError):
-        await call.answer()
         return
-    order = await db.get_order(oid)
-    if order and order["user_id"] == call.from_user.id and order["status"] == "pending":
-        await db.mark_order_status(oid, "cancelled")
-    await call.message.edit_text("Оплата отменена.", reply_markup=home_kb())
-    await call.answer()
+
+    if isinstance(origin, (MessageOriginChat, MessageOriginChannel)):
+        await message.answer(
+            "❌ Это сообщение переслано из канала или группы, а не от конкретного пользователя.\n"
+            "Перешлите личное сообщение от человека или нажмите <b>«Выбрать пользователя»</b> под строкой ввода.",
+            parse_mode="HTML",
+            reply_markup=select_recipient_reply_kb(),
+        )
+        return
+
+    if not isinstance(origin, MessageOriginUser):
+        await message.answer(
+            "❌ Не удалось определить автора сообщения. Воспользуйтесь кнопкой <b>«Выбрать пользователя»</b>.",
+            parse_mode="HTML",
+            reply_markup=select_recipient_reply_kb(),
+        )
+        return
+
+    sender = origin.sender_user
+    if sender.is_bot:
+        await message.answer(
+            "❌ Нельзя отправлять анонимные сообщения ботам. Выберите реального пользователя.",
+            reply_markup=select_recipient_reply_kb(),
+        )
+        return
+
+    recipient_id = sender.id
+    if recipient_id == message.from_user.id:
+        await state.clear()
+        await message.answer(
+            "❌ Нельзя отправлять анонимные сообщения самому себе!",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        await render_home(message, db, message.from_user.id)
+        return
+
+    await state.update_data(
+        recipient_id=recipient_id,
+        recipient_name=sender.full_name,
+        recipient_username=sender.username,
+    )
+    await state.set_state(AskState.question)
+
+    label = sender.full_name or (f"@{sender.username}" if sender.username else f"ID {recipient_id}")
+    await message.answer(
+        f"✅ Получатель выбран: <b>{html.escape(label)}</b>\n\n"
+        "Напишите ваше анонимное сообщение одним сообщением (текст, фото, видео, голос или стикер).\n"
+        "Для отмены введите /cancel.",
+        parse_mode="HTML",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+
+
+@router.message(SendMsgState.waiting_recipient, F.text == "Отмена", ~F.forward_origin)
+async def send_msg_cancel(message: Message, state: FSMContext, db: Database):
+    await state.clear()
+    await message.answer("Отправка отменена.", reply_markup=ReplyKeyboardRemove())
+    await render_home(message, db, message.from_user.id)
+
+
+@router.message(SendMsgState.waiting_recipient, ~F.text.startswith("/"))
+async def send_msg_invalid_input(message: Message):
+    await message.answer(
+        "Пожалуйста, нажмите кнопку <b>«Выбрать пользователя»</b> под строкой ввода "
+        "или перешлите сообщение от получателя.\n"
+        "Для отмены нажмите «Отмена».",
+        parse_mode="HTML",
+        reply_markup=select_recipient_reply_kb(),
+    )
 
 
 # --- Вопросы и ответы ---
@@ -902,8 +640,7 @@ async def pay_cryptobot_cancel(call: CallbackQuery, db: Database):
 async def receive_question(message: Message, state: FSMContext, db: Database):
     data = await state.get_data()
     recipient_id = data.get("recipient_id")
-    recipient_link = data.get("recipient_link")
-    if not recipient_id or not recipient_link:
+    if not recipient_id:
         await state.clear()
         await message.answer("Ошибка: адресат не найден.")
         await render_home(message, db, message.from_user.id)
@@ -915,8 +652,62 @@ async def receive_question(message: Message, state: FSMContext, db: Database):
     snd_html = "💌 <b>Вы отправили вопрос!</b>"
 
     content_type, text_content, file_id = extract_question_payload(message)
-    notice_id = None
+    target = await db.get_user(recipient_id)
 
+    # Получателя ещё нет в базе -> сохраняем как отложенное сообщение
+    if not target:
+        pid = await db.add_pending_message(
+            sender_id=message.from_user.id,
+            recipient_id=recipient_id,
+            sender_message_id=message.message_id,
+            content_type=content_type,
+            text_content=text_content,
+            file_id=file_id,
+        )
+        confirm_msg_id = await send_sender_confirmation(
+            message,
+            "⏳ <b>Сообщение сохранено и ждёт получателя!</b>",
+            "⏳ Сообщение сохранено и ждёт получателя!",
+            del_markup=None,
+        )
+        await db.update_pending_sender_message_id(pid, confirm_msg_id)
+
+        preview = short_preview(text_content)
+        msg_body = f"\nТекст: <blockquote>{preview}</blockquote>" if preview else ""
+        await log_event(
+            message.bot,
+            "new_message",
+            f"⏳ <b>Отложенное сообщение #{pid}</b>\n"
+            f"От: {format_user_label(message.from_user.id, message.from_user.full_name, message.from_user.username)}\n"
+            f"Кому (ещё не в боте): {format_user_label(recipient_id, data.get('recipient_name'), data.get('recipient_username'))}\n"
+            f"Тип: <code>{content_type}</code>"
+            f"{msg_body}",
+        )
+
+        try:
+            await message.delete()
+        except Exception:
+            pass
+
+        invite_link = await user_link(message.bot, db, message.from_user.id)
+        share_text = "Тебе пришло анонимное сообщение! Запусти бота, чтобы прочитать его 💌"
+        share_url = f"https://t.me/share/url?url={quote(invite_link)}&text={quote(share_text)}"
+        invite_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔗 Скопировать приглашение", copy_text=CopyTextButton(text=invite_link))],
+            [InlineKeyboardButton(text="📤 Отправить другу", url=share_url)],
+            [InlineKeyboardButton(text="🏠 В главное меню", callback_data="home")],
+        ])
+        await message.answer(
+            "🔔 Этот пользователь ещё не запускал бота.\n\n"
+            "Мы сохранили ваше сообщение и <b>автоматически доставим</b> его, как только он впервые нажмёт /start.\n\n"
+            f"Пригласите друга по ссылке:\n<code>{html.escape(invite_link)}</code>",
+            parse_mode="HTML",
+            reply_markup=invite_kb,
+        )
+        await state.clear()
+        return
+
+    notice_id = None
     try:
         if message.text:
             sent = await message.bot.send_message(
@@ -944,7 +735,7 @@ async def receive_question(message: Message, state: FSMContext, db: Database):
                     reply_to_message_id=notice_id,
                 )
         else:
-            notice = await bot_send_notice(message.bot, recipient_id, rec_html)
+            notice = await message.bot.send_message(recipient_id, rec_html, parse_mode="HTML")
             notice_id = notice.message_id
             sent = await message.bot.copy_message(
                 chat_id=recipient_id,
@@ -973,11 +764,10 @@ async def receive_question(message: Message, state: FSMContext, db: Database):
         await state.clear()
         return
 
-    rec_user = await db.get_user(recipient_id)
     rec_label = format_user_label(
         recipient_id,
-        rec_user["user_name"] if rec_user else None,
-        rec_user["username"] if rec_user else None,
+        target["user_name"],
+        target["username"],
     )
     preview = short_preview(text_content)
     msg_body = f"\nТекст: <blockquote>{preview}</blockquote>" if preview else ""
@@ -992,54 +782,7 @@ async def receive_question(message: Message, state: FSMContext, db: Database):
     )
 
     del_markup = sender_delete_kb(qid) if should_show_delete_btn(message.from_user.id) else None
-    confirm_msg_id = message.message_id
-
-    if message.text:
-        confirm = await message.answer(
-            f"{snd_html}\n\n{html.escape(message.text)}",
-            parse_mode="HTML",
-            reply_markup=del_markup,
-        )
-        confirm_msg_id = confirm.message_id
-    elif supports_caption(message):
-        sender_caption = build_labeled_caption(snd_plain, snd_html, message.caption)
-        if sender_caption is not None:
-            confirm = await message.bot.copy_message(
-                chat_id=message.chat.id,
-                from_chat_id=message.chat.id,
-                message_id=message.message_id,
-                caption=sender_caption,
-                parse_mode="HTML",
-                reply_markup=del_markup,
-            )
-            confirm_msg_id = confirm.message_id
-        else:
-            media_copy = await message.bot.copy_message(
-                chat_id=message.chat.id,
-                from_chat_id=message.chat.id,
-                message_id=message.message_id,
-            )
-            confirm = await message.answer(
-                f"{snd_html}\n\n<i>Медиасообщение с текстом отправлено.</i>",
-                parse_mode="HTML",
-                reply_to_message_id=media_copy.message_id,
-                reply_markup=del_markup,
-            )
-            confirm_msg_id = confirm.message_id
-    else:
-        media_copy = await message.bot.copy_message(
-            chat_id=message.chat.id,
-            from_chat_id=message.chat.id,
-            message_id=message.message_id,
-        )
-        confirm = await message.answer(
-            snd_html,
-            parse_mode="HTML",
-            reply_to_message_id=media_copy.message_id,
-            reply_markup=del_markup,
-        )
-        confirm_msg_id = confirm.message_id
-
+    confirm_msg_id = await send_sender_confirmation(message, snd_html, snd_plain, del_markup=del_markup)
     await db.update_sender_message_id(qid, confirm_msg_id)
 
     try:
@@ -1049,10 +792,6 @@ async def receive_question(message: Message, state: FSMContext, db: Database):
 
     await render_home(message, db, message.from_user.id)
     await state.clear()
-
-
-async def bot_send_notice(bot, recipient_id: int, rec_html: str):
-    return await bot.send_message(recipient_id, rec_html, parse_mode="HTML")
 
 
 @router.callback_query(F.data.startswith("del_ask:"))
@@ -1258,7 +997,9 @@ async def send_reply(message: Message, state: FSMContext, db: Database):
 
     async def try_send_with_or_without_reply(send_fn):
         try:
-            return await send_fn(reply_to=sender_message_id)
+            if sender_message_id:
+                return await send_fn(reply_to=sender_message_id)
+            return await send_fn(reply_to=None)
         except TelegramBadRequest:
             return await send_fn(reply_to=None)
 

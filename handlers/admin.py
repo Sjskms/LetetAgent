@@ -11,14 +11,8 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from config import ADMIN_IDS, bot_config, payment_config
 from data.database import Database
-from handlers.user import (
-    extract_question_payload,
-    fmt_price,
-    format_user_label,
-    log_event,
-    process_referral_payouts,
-    question_kb,
-)
+from handlers.user import extract_question_payload, question_kb
+from Payment.common import fmt_price, format_user_label
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -37,6 +31,7 @@ LOG_EVENT_LABELS = {
     "new_reply": "💬 Новый ответ",
     "payment_manual": "💳 Новый платёж по карте",
     "payment_cryptobot": "💎 Новый платёж CryptoBot",
+    "payment_yookassa": "🏦 Новый платёж ЮKassa",
 }
 
 
@@ -51,6 +46,8 @@ class AdminState(StatesGroup):
     edit_name = State()
     edit_comment = State()
     edit_crypto_token = State()
+    edit_yk_shop = State()
+    edit_yk_secret = State()
     add_pos_days = State()
     add_pos_price = State()
     edit_ref_percent = State()
@@ -180,12 +177,18 @@ def payment_menu_text() -> str:
     cfg = payment_config.all()
     manual = cfg.get("manual", {})
     crypto = cfg.get("cryptobot", {})
+    yookassa = cfg.get("yookassa", {})
     positions = payment_config.get_positions()
 
     m_state = "Вкл ✅" if manual.get("enabled", False) else "Выкл ❌"
     c_state = "Вкл ✅" if crypto.get("enabled", False) else "Выкл ❌"
+    yk_state = "Вкл ✅" if yookassa.get("enabled", False) else "Выкл ❌"
+
     has_token = "Задан ✅" if payment_config.get_cryptobot_token() else "Не задан ❌"
     net = "Testnet" if crypto.get("testnet", False) else "Mainnet"
+    yk_shop, yk_secret = payment_config.get_yookassa_creds()
+    yk_creds = "Заданы ✅" if (yk_shop and yk_secret) else "Не заданы ❌"
+
     pos_lines = "\n".join(
         f"  • {p['days']} дн. — {fmt_price(p['price'])} ₽" for p in positions
     ) or "  <i>Нет позиций</i>"
@@ -198,6 +201,8 @@ def payment_menu_text() -> str:
         f"• Получатель: {html.escape(str(manual.get('recipient_name', '')))}\n\n"
         f"<b>2. CryptoBot:</b> {c_state}\n"
         f"• Токен: {has_token} | Сеть: {net}\n\n"
+        f"<b>3. ЮKassa:</b> {yk_state}\n"
+        f"• Shop ID / Secret Key: {yk_creds}\n\n"
         f"<b>Позиции Premium ({len(positions)}):</b>\n{pos_lines}\n\n"
         "<i>Настройки хранятся в data/payment.json</i>"
     )
@@ -207,6 +212,7 @@ def payment_menu_kb():
     cfg = payment_config.all()
     m_on = bool(cfg.get("manual", {}).get("enabled", False))
     c_on = bool(cfg.get("cryptobot", {}).get("enabled", False))
+    yk_on = bool(cfg.get("yookassa", {}).get("enabled", False))
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
             text=f"💳 Ручная оплата: {'Вкл ✅' if m_on else 'Выкл ❌'}",
@@ -218,6 +224,11 @@ def payment_menu_kb():
             callback_data="admpay:toggle_crypto",
         )],
         [InlineKeyboardButton(text="🔑 Настройки CryptoBot", callback_data="admpay:crypto_menu")],
+        [InlineKeyboardButton(
+            text=f"🏦 ЮKassa: {'Вкл ✅' if yk_on else 'Выкл ❌'}",
+            callback_data="admpay:toggle_yookassa",
+        )],
+        [InlineKeyboardButton(text="🔑 Настройки ЮKassa", callback_data="admpay:yookassa_menu")],
         [InlineKeyboardButton(text="📦 Позиции (тарифы)", callback_data="admpay:positions")],
         [InlineKeyboardButton(text="◀️ Назад в админ-меню", callback_data="adm:back")],
     ])
@@ -238,6 +249,14 @@ def crypto_edit_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔑 Указать / сменить API токен", callback_data="admpay:edit_crypto_token")],
         [InlineKeyboardButton(text=f"🌐 Сеть: {net}", callback_data="admpay:toggle_testnet")],
+        [InlineKeyboardButton(text="◀️ Назад к оплате", callback_data="adm:payment")],
+    ])
+
+
+def yookassa_edit_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🏪 Указать / сменить Shop ID", callback_data="admpay:edit_yk_shop")],
+        [InlineKeyboardButton(text="🔑 Указать / сменить Secret Key", callback_data="admpay:edit_yk_secret")],
         [InlineKeyboardButton(text="◀️ Назад к оплате", callback_data="adm:payment")],
     ])
 
@@ -380,12 +399,12 @@ async def admin_action(call: CallbackQuery, state: FSMContext, db: Database):
             pass
     elif action == "pay_stats":
         ps = await db.payment_stats()
-        real_sum = float(ps.get("manual_sum", 0)) + float(ps.get("crypto_sum", 0))
-        real_cnt = int(ps.get("manual_count", 0)) + int(ps.get("crypto_count", 0))
+        real_sum = float(ps.get("manual_sum", 0)) + float(ps.get("crypto_sum", 0)) + float(ps.get("yk_sum", 0))
+        real_cnt = int(ps.get("manual_count", 0)) + int(ps.get("crypto_count", 0)) + int(ps.get("yk_count", 0))
         txt = (
             "💰 <b>Статистика платежей</b>\n\n"
             f"<b>Всего оплачено заказов:</b> {ps['paid_count']} на <b>{fmt_price(ps['paid_sum'])} ₽</b>\n"
-            f"• Реальными деньгами (карта + CryptoBot): {real_cnt} на <b>{fmt_price(real_sum)} ₽</b>\n\n"
+            f"• Реальными деньгами (карта + CryptoBot + ЮKassa): {real_cnt} на <b>{fmt_price(real_sum)} ₽</b>\n\n"
             "<b>По периодам:</b>\n"
             f"• Сегодня: {ps['today_count']} шт. — <b>{fmt_price(ps['today_sum'])} ₽</b>\n"
             f"• За 7 дней: {ps['week_count']} шт. — <b>{fmt_price(ps['week_sum'])} ₽</b>\n"
@@ -393,10 +412,12 @@ async def admin_action(call: CallbackQuery, state: FSMContext, db: Database):
             "<b>По способам оплаты:</b>\n"
             f"• 💳 Карта (ручная): {ps['manual_count']} шт. — <b>{fmt_price(ps['manual_sum'])} ₽</b>\n"
             f"• 💎 CryptoBot: {ps['crypto_count']} шт. — <b>{fmt_price(ps['crypto_sum'])} ₽</b>\n"
+            f"• 🏦 ЮKassa: {ps.get('yk_count', 0)} шт. — <b>{fmt_price(ps.get('yk_sum', 0))} ₽</b>\n"
             f"• 💰 С баланса: {ps['balance_count']} шт. — <b>{fmt_price(ps['balance_sum'])} ₽</b>\n\n"
             "<b>Статус заявок / рефералы:</b>\n"
             f"• ⏳ Ожидают проверки (карта): <b>{ps.get('pending_manual', 0)}</b>\n"
             f"• ⏳ Неоплаченные счета CryptoBot: <b>{ps.get('pending_crypto', 0)}</b>\n"
+            f"• ⏳ Неоплаченные счета ЮKassa: <b>{ps.get('pending_yk', 0)}</b>\n"
             f"• ❌ Отклонённые заявки: <b>{ps.get('rejected_count', 0)}</b>\n"
             f"• 👥 Выплачено рефералам: <b>{fmt_price(ps.get('ref_sum', 0))} ₽</b>"
         )
@@ -532,7 +553,7 @@ async def save_log_chat(message: Message, state: FSMContext):
         try:
             chat_id = int(raw)
         except ValueError:
-            await message.answer("Введите числовой ID чата (например `-100...`), `0` для сброса или перешлите сообщение из канала.")
+            await message.answer("Введите числовой ID чата (например -100...), 0 для сброса или перешлите сообщение из канала.")
             return
 
     try:
@@ -657,118 +678,6 @@ async def balance_apply_amount(message: Message, state: FSMContext, db: Database
     )
 
 
-# --- Подтверждение / отклонение ручной оплаты админом ---
-
-@router.callback_query(F.data.startswith("adm_pay_ok:"))
-async def adm_confirm_manual_payment(call: CallbackQuery, db: Database):
-    if not is_admin(call.from_user.id):
-        await call.answer("Нет доступа", show_alert=True)
-        return
-    try:
-        oid = int(call.data.split(":", 1)[1])
-    except (IndexError, ValueError):
-        await call.answer("Некорректный ID заказа.", show_alert=True)
-        return
-
-    order = await db.get_order(oid)
-    if not order:
-        await call.answer("Заказ не найден.", show_alert=True)
-        return
-
-    if not await db.mark_order_paid(oid, handled_by=call.from_user.id):
-        await call.answer("Эта заявка уже обработана другим администратором.", show_alert=True)
-        return
-
-    try:
-        await db.grant_premium(int(order["user_id"]), int(order["days"]))
-    except ValueError as e:
-        await call.answer(f"Ошибка выдачи Premium: {e}", show_alert=True)
-        return
-
-    await process_referral_payouts(call.bot, db, oid, int(order["user_id"]), float(order["price"]))
-
-    buyer = await db.get_user(int(order["user_id"]))
-    buyer_label = format_user_label(
-        int(order["user_id"]),
-        buyer["user_name"] if buyer else None,
-        buyer["username"] if buyer else None,
-    )
-    await log_event(
-        call.bot,
-        "payment_manual",
-        f"💳 <b>Новый платёж по карте #{oid}</b>\n"
-        f"Покупатель: {buyer_label}\n"
-        f"Тариф: <b>{order['days']} дн.</b>\n"
-        f"Сумма: <b>{fmt_price(order['price'])} ₽</b>\n"
-        f"Подтвердил: {format_user_label(call.from_user.id, call.from_user.full_name, call.from_user.username)}",
-    )
-
-    adm_tag = f"@{call.from_user.username}" if call.from_user.username else str(call.from_user.id)
-    suffix = f"\n\n✅ <b>Подтверждено</b> ({html.escape(adm_tag)})"
-    try:
-        if call.message.caption is not None:
-            await call.message.edit_caption(caption=(call.message.caption or "") + suffix, parse_mode="HTML", reply_markup=None)
-        else:
-            await call.message.edit_text((call.message.text or "") + suffix, parse_mode="HTML", reply_markup=None)
-    except Exception:
-        pass
-
-    try:
-        await call.bot.send_message(
-            int(order["user_id"]),
-            f"🎉 <b>Оплата по заявке #{oid} подтверждена!</b>\n\n"
-            f"Вам активирован Premium на <b>{order['days']} дн.</b> ⭐",
-            parse_mode="HTML",
-        )
-    except Exception:
-        pass
-
-    await call.answer("Оплата подтверждена, Premium выдан!")
-
-
-@router.callback_query(F.data.startswith("adm_pay_no:"))
-async def adm_reject_manual_payment(call: CallbackQuery, db: Database):
-    if not is_admin(call.from_user.id):
-        await call.answer("Нет доступа", show_alert=True)
-        return
-    try:
-        oid = int(call.data.split(":", 1)[1])
-    except (IndexError, ValueError):
-        await call.answer("Некорректный ID заказа.", show_alert=True)
-        return
-
-    order = await db.get_order(oid)
-    if not order:
-        await call.answer("Заказ не найден.", show_alert=True)
-        return
-
-    if not await db.mark_order_status(oid, "rejected", handled_by=call.from_user.id):
-        await call.answer("Эта заявка уже обработана.", show_alert=True)
-        return
-
-    adm_tag = f"@{call.from_user.username}" if call.from_user.username else str(call.from_user.id)
-    suffix = f"\n\n❌ <b>Отклонено</b> ({html.escape(adm_tag)})"
-    try:
-        if call.message.caption is not None:
-            await call.message.edit_caption(caption=(call.message.caption or "") + suffix, parse_mode="HTML", reply_markup=None)
-        else:
-            await call.message.edit_text((call.message.text or "") + suffix, parse_mode="HTML", reply_markup=None)
-    except Exception:
-        pass
-
-    try:
-        await call.bot.send_message(
-            int(order["user_id"]),
-            f"❌ <b>Заявка #{oid} на оплату отклонена администратором.</b>\n"
-            "Если это ошибка, проверьте реквизиты и создайте заявку заново.",
-            parse_mode="HTML",
-        )
-    except Exception:
-        pass
-
-    await call.answer("Заявка отклонена")
-
-
 # --- Управление оплатой и позициями ---
 
 @router.callback_query(F.data.startswith("admpay:"))
@@ -791,6 +700,13 @@ async def adm_payment_actions(call: CallbackQuery, state: FSMContext):
     if action == "toggle_crypto":
         cur = bool(payment_config.get("cryptobot", {}).get("enabled", False))
         await payment_config.update_cryptobot(enabled=not cur)
+        await call.message.edit_text(payment_menu_text(), reply_markup=payment_menu_kb(), parse_mode="HTML")
+        await call.answer("Сохранено")
+        return
+
+    if action == "toggle_yookassa":
+        cur = bool(payment_config.get("yookassa", {}).get("enabled", False))
+        await payment_config.update_yookassa(enabled=not cur)
         await call.message.edit_text(payment_menu_text(), reply_markup=payment_menu_kb(), parse_mode="HTML")
         await call.answer("Сохранено")
         return
@@ -824,6 +740,23 @@ async def adm_payment_actions(call: CallbackQuery, state: FSMContext):
             "Получить токен можно в @CryptoBot → Crypto Pay → Create App."
         )
         await call.message.edit_text(txt, reply_markup=crypto_edit_kb(), parse_mode="HTML")
+        await call.answer()
+        return
+
+    if action == "yookassa_menu":
+        shop_id, secret_key = payment_config.get_yookassa_creds()
+        masked_sec = (
+            f"{secret_key[:6]}...{secret_key[-4:]}"
+            if len(secret_key) > 12
+            else ("Задан" if secret_key else "Не задан")
+        )
+        txt = (
+            "🏦 <b>Настройки ЮKassa</b>\n\n"
+            f"🏪 Shop ID: <code>{html.escape(shop_id or 'Не задан')}</code>\n"
+            f"🔑 Secret Key: <code>{html.escape(masked_sec)}</code>\n"
+            "<i>Данные можно задать здесь или в .env (YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY).</i>"
+        )
+        await call.message.edit_text(txt, reply_markup=yookassa_edit_kb(), parse_mode="HTML")
         await call.answer()
         return
 
@@ -863,6 +796,12 @@ async def adm_payment_actions(call: CallbackQuery, state: FSMContext):
     elif action == "edit_crypto_token":
         await state.set_state(AdminState.edit_crypto_token)
         await call.message.answer("Отправьте API-токен CryptoBot (или /cancel):")
+    elif action == "edit_yk_shop":
+        await state.set_state(AdminState.edit_yk_shop)
+        await call.message.answer("Отправьте Shop ID магазина ЮKassa (или /cancel):")
+    elif action == "edit_yk_secret":
+        await state.set_state(AdminState.edit_yk_secret)
+        await call.message.answer("Отправьте Secret Key (секретный ключ API) ЮKassa (или /cancel):")
     elif action == "add_pos":
         await state.set_state(AdminState.add_pos_days)
         await call.message.answer("Введите количество дней Premium для новой позиции (целое число > 0, или /cancel):")
@@ -913,6 +852,24 @@ async def save_crypto_token(message: Message, state: FSMContext):
     await payment_config.update_cryptobot(api_token=(message.text or "").strip())
     await state.clear()
     await message.answer("✅ API токен CryptoBot сохранён в data/payment.json.", reply_markup=payment_menu_kb())
+
+
+@router.message(AdminState.edit_yk_shop, ~F.text.startswith("/"))
+async def save_yk_shop(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await payment_config.update_yookassa(shop_id=(message.text or "").strip())
+    await state.clear()
+    await message.answer("✅ Shop ID ЮKassa сохранён в data/payment.json.", reply_markup=payment_menu_kb())
+
+
+@router.message(AdminState.edit_yk_secret, ~F.text.startswith("/"))
+async def save_yk_secret(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await payment_config.update_yookassa(secret_key=(message.text or "").strip())
+    await state.clear()
+    await message.answer("✅ Secret Key ЮKassa сохранён в data/payment.json.", reply_markup=payment_menu_kb())
 
 
 @router.message(AdminState.add_pos_days, ~F.text.startswith("/"))
