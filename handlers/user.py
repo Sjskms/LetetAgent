@@ -23,10 +23,26 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
 )
+from keyboard.user_kb import (
+    again_kb,
+    home_kb,
+    invite_kb,
+    link_change_kb,
+    main_kb,
+    profile_kb,
+    question_kb,
+    recipient_restore_kb,
+    referral_info_kb,
+    revealed_kb,
+    select_recipient_reply_kb,
+    sender_confirm_delete_kb,
+    sender_delete_kb,
+)
 
 from config import ADMIN_IDS, bot_config
 from data.database import Database
-from Payment.common import fmt_price, format_user_label, log_event, short_preview
+
+from Payment.common import fmt_price, format_user_label, has_any_payment_method, log_event, short_preview
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -123,19 +139,7 @@ async def user_link(bot, db: Database, user_id: int) -> str:
     return f"https://t.me/{me.username}?start={row['link_token']}"
 
 
-def main_kb(link: str):
-    share_text = "Задай мне анонимный вопрос! Отвечу честно 👇"
-    share_url = f"https://t.me/share/url?url={quote(link)}&text={quote(share_text)}"
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💌 Отправить сообщение", callback_data="send_msg")],
-        [InlineKeyboardButton(text="🔗 Скопировать ссылку", copy_text=CopyTextButton(text=link))],
-        [InlineKeyboardButton(text="📤 Поделиться ссылкой", url=share_url)],
-        [InlineKeyboardButton(text="❓ Как получить вопросы?", callback_data="how")],
-        [InlineKeyboardButton(text="⭐ Купить Premium", callback_data="buy_premium")],
-        [InlineKeyboardButton(text="👤 Профиль", callback_data="profile")],
-        [InlineKeyboardButton(text="✏️ Изменить ссылку", callback_data="change_link")],
-    ])
-
+   
 
 def select_recipient_reply_kb():
     return ReplyKeyboardMarkup(
@@ -159,65 +163,6 @@ def select_recipient_reply_kb():
     )
 
 
-def home_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="🏠 В главное меню", callback_data="home")
-    ]])
-
-
-def profile_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⭐ Купить Premium", callback_data="buy_premium")],
-        [InlineKeyboardButton(text="👥 Реферальная система", callback_data="referral_info")],
-        [InlineKeyboardButton(text="🏠 В главное меню", callback_data="home")],
-    ])
-
-
-def link_change_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🎲 Случайная ссылка", callback_data="change_link_random")],
-        [InlineKeyboardButton(text="🏠 В главное меню", callback_data="home")],
-    ])
-
-
-def question_kb(qid: int):
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="💬 Ответить", callback_data=f"reply:{qid}"),
-        InlineKeyboardButton(text="🕵 Кто это?", callback_data=f"who:{qid}"),
-    ]])
-
-
-def revealed_kb(qid: int, author_url: str):
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="👤 Профиль автора", url=author_url)],
-        [InlineKeyboardButton(text="💬 Ответить", callback_data=f"reply:{qid}")],
-        [InlineKeyboardButton(text="🔒 Скрыть информацию", callback_data=f"hide:{qid}")],
-    ])
-
-
-def again_kb(link: str):
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="❓ Задать ещё вопрос", url=link)
-    ]])
-
-
-def sender_delete_kb(qid: int):
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="🗑 Удалить", callback_data=f"del_ask:{qid}")
-    ]])
-
-
-def sender_confirm_delete_kb(qid: int):
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✅ Да, удалить", callback_data=f"del_yes:{qid}"),
-        InlineKeyboardButton(text="❌ Отмена", callback_data=f"del_no:{qid}"),
-    ]])
-
-
-def recipient_restore_kb(qid: int):
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="♻️ Восстановить", callback_data=f"restore:{qid}")
-    ]])
 
 
 async def send_stored_question_to_recipient(
@@ -401,11 +346,11 @@ async def render_home(message: Message, db: Database, user_id: int, edit: bool =
     )
     if edit:
         try:
-            await message.edit_text(text, reply_markup=main_kb(link), parse_mode="HTML")
+            await message.edit_text(text, reply_markup=main_kb(link, user_id), parse_mode="HTML")
             return
         except Exception:
             pass
-    await message.answer(text, reply_markup=main_kb(link), parse_mode="HTML")
+    await message.answer(text, reply_markup=main_kb(link, user_id), parse_mode="HTML")
 
 
 def get_question_body(message: Message) -> str:
@@ -1192,12 +1137,15 @@ async def profile(call: CallbackQuery, db: Database):
             pass
 
     text = (
-        "👤 <b>Профиль</b>\n\n"
-        f"💰 Баланс: <b>{fmt_price(row['balance'])} ₽</b>\n"
-        f"Premium: <b>{status}</b>\n"
-        f"Получено вопросов: <b>{row['received_messages']}</b>\n"
-        f"Отправлено вопросов: <b>{row['sent_messages']}</b>\n"
-        f"Приглашено пользователей: <b>{row['invited_users']}</b>"
+        "👤 <b>ТВОЙ ПРОФИЛЬ</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"💰 <b>Баланс</b>\n　└ <code>{fmt_price(row['balance'])} ₽</code>\n\n"
+        f"⭐ <b>Premium</b>\n　└ {status}\n\n"
+        "💌 <b>Сообщения</b>\n"
+        f"　├ Получено: <b>{row['received_messages']}</b>\n"
+        f"　└ Отправлено: <b>{row['sent_messages']}</b>\n\n"
+        "👥 <b>Приглашения</b>\n"
+        f"　└ Пользователей приглашено: <b>{row['invited_users']}</b>"
     )
     await call.message.edit_text(text, parse_mode="HTML", reply_markup=profile_kb())
     await call.answer()
@@ -1233,7 +1181,7 @@ async def referral_info(call: CallbackQuery, db: Database):
         f"Всего заработано с рефералов: <b>{fmt_price(stats['total_earned'])} ₽</b>\n\n"
         "<b>Статистика по уровням:</b>\n"
         + "\n".join(lvl_lines)
-        + f"\n\n🔗 <b>Ваша ссылка:</b>\n<code>{html.escape(link)}</code>\n"
+        + f"\n\n🔗 <b>Ваша ссылка:</b>\n<code>{html.escape(link)}</code>\n\n"
         "<i>Каждый, кто впервые зайдёт в бота по вашей ссылке, становится вашим рефералом!</i>"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
