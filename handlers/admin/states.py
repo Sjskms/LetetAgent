@@ -1,0 +1,28 @@
+from aiogram.fsm.state import State, StatesGroup
+
+
+class AdminState(StatesGroup):
+    broadcast_collect = State()
+    broadcast_button_text = State()
+    broadcast_button_url = State()
+    askall = State()
+    premium_uid = State()
+    premium_days = State()
+    revoke_uid = State()
+    edit_card = State()
+    edit_bank = State()
+    edit_name = State()
+    edit_comment = State()
+    edit_crypto_token = State()
+    edit_yk_shop = State()
+    edit_yk_secret = State()
+    add_pos_days = State()
+    add_pos_price = State()
+    edit_ref_percent = State()
+    edit_log_chat = State()
+    balance_user = State()
+    balance_amount = State()
+    edit_stars_rate = State()
+    edit_complaints_chat = State()
+    edit_reveal_price = State()
+    edit_reveal_quota = State()
