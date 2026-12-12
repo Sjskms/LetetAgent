@@ -8,7 +8,9 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import BOT_TOKEN, DB_PATH
 from data.database import Database
-from handlers import admin, user
+from handlers.user import router as user_router
+from handlers.admin import router as admin_router
+
 from Payment import router as payment_router
 
 
@@ -26,10 +28,11 @@ async def main():
 
     # Передаём БД в хендлеры через workflow data.
     dp["db"] = db
-
-    dp.include_router(admin.router)
+    
+    dp.include_router(admin_router)
+    dp.include_router(user_router)
     dp.include_router(payment_router)
-    dp.include_router(user.router)
+    
 
     await dp.start_polling(bot)
 

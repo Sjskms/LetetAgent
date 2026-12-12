@@ -30,11 +30,24 @@ ADMIN_IDS = {
 if not BOT_TOKEN:
     raise RuntimeError("Укажите BOT_TOKEN в файле .env")
 
+
+
+
 DEFAULT_BOT_CONFIG: dict[str, Any] = {
     "notify_link_visit": True,
     "delete_mode": "premium",    # "off" / "all" / "premium" / "admin"
     "restore_enabled": True,
     "referral_enabled": True,
+    # Жалобы и открытие автора
+    "complaints_enabled": True,
+    "complaints_chat_id": None,
+    "reveal_price": 10.0,
+    "reveal_free_quota": 3,
+    # Рейтинг
+    "rating_notify_enabled": True,
+    "rating_notify_period": "day",   # "day" / "week" / "month" / "all"
+    "rating_enabled": True,
+    "referral_button_enabled": True,
     "referral_levels": {
         "1": {"enabled": True, "percent": 15.0},
         "2": {"enabled": True, "percent": 5.0},
@@ -42,14 +55,16 @@ DEFAULT_BOT_CONFIG: dict[str, Any] = {
     },
     "logging": {
         "enabled": False,
-        "chat_id": None,         # None = отправка в ЛС всем ADMIN_IDS
+        "chat_id": None,
         "events": {
             "new_user": True,
             "new_message": True,
             "new_reply": True,
+            "new_complaint": True,
             "payment_manual": True,
             "payment_cryptobot": True,
             "payment_yookassa": True,
+            "payment_stars": True,
         },
     },
 }
@@ -79,6 +94,10 @@ DEFAULT_PAYMENT_CONFIG: dict[str, Any] = {
         "enabled": False,
         "shop_id": ENV_YOOKASSA_SHOP_ID,
         "secret_key": ENV_YOOKASSA_SECRET_KEY,
+    },
+    "stars": {
+        "enabled": True,
+        "stars_per_rub": 1.0,
     },
 }
 
@@ -200,10 +219,25 @@ class BotConfig(JsonConfigBase):
             self._write_sync(data)
             return data
 
+    async def set_complaints_chat_id(self, chat_id: int | None) -> dict[str, Any]:
+        async with self._lock:
+            data = self._read_sync()
+            data["complaints_chat_id"] = chat_id
+            self._write_sync(data)
+            return data
+
 
 class PaymentConfig(JsonConfigBase):
     def __init__(self, path: str | Path):
         super().__init__(path, DEFAULT_PAYMENT_CONFIG)
+
+    async def update_stars(self, **kwargs) -> dict[str, Any]:
+        async with self._lock:
+            data = self._read_sync()
+            st = data.setdefault("stars", copy.deepcopy(DEFAULT_PAYMENT_CONFIG["stars"]))
+            st.update(kwargs)
+            self._write_sync(data)
+            return data
 
     def get_positions(self) -> list[dict[str, Any]]:
         data = self._read_sync()
