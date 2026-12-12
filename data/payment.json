@@ -1,0 +1,45 @@
+{
+  "positions": [
+    {
+      "id": "p1",
+      "days": 1,
+      "price": 29
+    },
+    {
+      "id": "p2",
+      "days": 7,
+      "price": 99
+    },
+    {
+      "id": "p3",
+      "days": 14,
+      "price": 169
+    },
+    {
+      "id": "p4",
+      "days": 30,
+      "price": 279
+    }
+  ],
+  "manual": {
+    "enabled": false,
+    "card_number": "+7000000000",
+    "bank_name": "Альфа",
+    "recipient_name": "Галина",
+    "comment": "Переведите точную сумму и отправьте скриншот чека (или нажмите «Отправить без чека»)."
+  },
+  "cryptobot": {
+    "enabled": true,
+    "api_token": "***",
+    "testnet": false
+  },
+  "yookassa": {
+    "enabled": false,
+    "shop_id": "",
+    "secret_key": ""
+  },
+  "stars": {
+    "enabled": true,
+    "stars_per_rub": 1.8
+  }
+}

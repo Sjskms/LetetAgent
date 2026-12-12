@@ -1,0 +1,42 @@
+{
+  "notify_link_visit": true,
+  "delete_mode": "all",
+  "restore_enabled": true,
+  "referral_enabled": false,
+  "complaints_enabled": true,
+  "complaints_chat_id": -1005763778505,
+  "reveal_price": 15.0,
+  "reveal_free_quota": 0,
+  "rating_notify_enabled": true,
+  "rating_notify_period": "day",
+  "rating_enabled": false,
+  "referral_button_enabled": false,
+  "referral_levels": {
+    "1": {
+      "enabled": true,
+      "percent": 15.0
+    },
+    "2": {
+      "enabled": true,
+      "percent": 5.0
+    },
+    "3": {
+      "enabled": true,
+      "percent": 2.0
+    }
+  },
+  "logging": {
+    "enabled": true,
+    "chat_id": -1005763778505,
+    "events": {
+      "new_user": true,
+      "new_message": true,
+      "new_reply": true,
+      "new_complaint": true,
+      "payment_manual": true,
+      "payment_cryptobot": true,
+      "payment_yookassa": true,
+      "payment_stars": true
+    }
+  }
+}

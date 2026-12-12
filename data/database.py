@@ -3,11 +3,28 @@ import string
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 import aiosqlite
 
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _period_since(period: str) -> str | None:
+    """Возвращает ISO-дату начала периода или None для 'all'."""
+    now = datetime.now(timezone.utc)
+    if period == "day":
+        dt = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    elif period == "week":
+        dt = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    elif period == "month":
+        dt = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    elif period == "all":
+        return None
+    else:
+        return None
+    return dt.isoformat(timespec="seconds")
 
 
 class Database:
@@ -131,6 +148,68 @@ class Database:
             if "external_id" not in order_cols:
                 await db.execute("ALTER TABLE orders ADD COLUMN external_id TEXT")
 
+            # --- Миграции: жалобы, блокировки, кредиты, рейтинг ---
+            async with db.execute("PRAGMA table_info(users)") as cur:
+                user_cols = {r["name"] for r in await cur.fetchall()}
+            for col_name, col_def in (
+                ("complaints_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("is_banned", "INTEGER NOT NULL DEFAULT 0"),
+                ("replies_sent", "INTEGER NOT NULL DEFAULT 0"),
+                ("reveal_credits", "INTEGER NOT NULL DEFAULT 0"),
+                ("hide_from_rating", "INTEGER NOT NULL DEFAULT 0"),
+                ("hide_exact", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in user_cols:
+                    await db.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+
+            async with db.execute("PRAGMA table_info(messages)") as cur:
+                msg_cols2 = {r["name"] for r in await cur.fetchall()}
+            for col_name, col_def in (
+                ("is_revealed", "INTEGER NOT NULL DEFAULT 0"),
+                ("revealed_by", "INTEGER"),
+            ):
+                if col_name not in msg_cols2:
+                    await db.execute(f"ALTER TABLE messages ADD COLUMN {col_name} {col_def}")
+
+            await db.executescript("""
+            CREATE TABLE IF NOT EXISTS complaints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                reporter_id INTEGER NOT NULL,
+                target_id INTEGER NOT NULL,
+                message_id INTEGER,
+                reason TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                handled_by INTEGER,
+                created_at TEXT NOT NULL,
+                handled_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS user_blocks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                blocker_id INTEGER NOT NULL,
+                blocked_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(blocker_id, blocked_id)
+            );
+            CREATE TABLE IF NOT EXISTS reveal_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                cost REAL NOT NULL DEFAULT 0,
+                used_credit INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS reply_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_complaints_status ON complaints(status);
+            CREATE INDEX IF NOT EXISTS idx_user_blocks_pair ON user_blocks(blocker_id, blocked_id);
+            CREATE INDEX IF NOT EXISTS idx_reveal_log_user ON reveal_log(user_id);
+            CREATE INDEX IF NOT EXISTS idx_reply_events_user ON reply_events(user_id);
+            CREATE INDEX IF NOT EXISTS idx_reply_events_created ON reply_events(created_at);
+            """)
+
             await db.commit()
 
     # --- Пользователи ---
@@ -146,7 +225,14 @@ class Database:
         row = await self.one(db, "SELECT 1 FROM users WHERE link_token=?", (token,))
         return row is not None
 
-    async def get_or_create_user(self, user_id: int, user_name: str, username: str, referral_token: str = None):
+    async def get_or_create_user(
+        self,
+        user_id: int,
+        user_name: str,
+        username: str,
+        referral_token: str = None,
+        free_reveal_credits: int = 0,
+    ):
         async with self.connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             row = await self.one(db, "SELECT * FROM users WHERE user_id=?", (user_id,))
@@ -166,9 +252,15 @@ class Database:
 
             token = await self.unique_token(db, length=5)
             await db.execute("""
-                INSERT INTO users (user_id, user_name, username, registered_at, link_token, referral_user_id)
-                VALUES (?, ?, ?, ?, ?, ?)
-            """, (user_id, user_name, username, now_iso(), token, ref_id))
+                INSERT INTO users (
+                    user_id, user_name, username, registered_at, link_token,
+                    referral_user_id, reveal_credits
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                user_id, user_name, username, now_iso(), token, ref_id,
+                max(0, int(free_reveal_credits)),
+            ))
 
             if ref_id:
                 await db.execute("UPDATE users SET invited_users = invited_users + 1 WHERE user_id=?", (ref_id,))
@@ -253,7 +345,27 @@ class Database:
             await db.commit()
             return old_bal, new_bal
 
-    # --- Отложенные сообщения (для незарегистрированных пользователей) ---
+    # --- Приватность рейтинга ---
+
+    async def set_hide_from_rating(self, uid: int, hide: bool) -> bool:
+        async with self.connect() as db:
+            await db.execute(
+                "UPDATE users SET hide_from_rating=? WHERE user_id=?",
+                (1 if hide else 0, uid),
+            )
+            await db.commit()
+            return hide
+
+    async def set_hide_exact(self, uid: int, hide: bool) -> bool:
+        async with self.connect() as db:
+            await db.execute(
+                "UPDATE users SET hide_exact=? WHERE user_id=?",
+                (1 if hide else 0, uid),
+            )
+            await db.commit()
+            return hide
+
+    # --- Отложенные сообщения ---
 
     async def add_pending_message(
         self,
@@ -298,7 +410,7 @@ class Database:
             await db.execute("DELETE FROM pending_messages WHERE id=?", (pid,))
             await db.commit()
 
-    # --- Реферальная система (3 уровня) ---
+    # --- Реферальная система ---
 
     async def apply_referral_rewards(
         self,
@@ -393,7 +505,7 @@ class Database:
                 "l3_earned": round(float(earned["e3"]), 2) if earned else 0.0,
             }
 
-    # --- Заказы и оплата Premium ---
+    # --- Заказы ---
 
     async def create_order(
         self,
@@ -481,7 +593,9 @@ class Database:
                     COALESCE(SUM(CASE WHEN method='yookassa' THEN 1 ELSE 0 END), 0) AS yk_count,
                     COALESCE(SUM(CASE WHEN method='yookassa' THEN price ELSE 0 END), 0) AS yk_sum,
                     COALESCE(SUM(CASE WHEN method='balance' THEN 1 ELSE 0 END), 0) AS balance_count,
-                    COALESCE(SUM(CASE WHEN method='balance' THEN price ELSE 0 END), 0) AS balance_sum
+                    COALESCE(SUM(CASE WHEN method='balance' THEN price ELSE 0 END), 0) AS balance_sum,
+                    COALESCE(SUM(CASE WHEN method='stars' THEN 1 ELSE 0 END), 0) AS stars_count,
+                    COALESCE(SUM(CASE WHEN method='stars' THEN price ELSE 0 END), 0) AS stars_sum
                 FROM orders
                 WHERE status='paid'
             """, (t_today, t_today, t_week, t_week, t_month, t_month))
@@ -490,6 +604,7 @@ class Database:
                     COALESCE(SUM(CASE WHEN status='pending' AND method='manual' THEN 1 ELSE 0 END), 0) AS pending_manual,
                     COALESCE(SUM(CASE WHEN status='pending' AND method='cryptobot' THEN 1 ELSE 0 END), 0) AS pending_crypto,
                     COALESCE(SUM(CASE WHEN status='pending' AND method='yookassa' THEN 1 ELSE 0 END), 0) AS pending_yk,
+                    COALESCE(SUM(CASE WHEN status='pending' AND method='stars' THEN 1 ELSE 0 END), 0) AS pending_stars,
                     COALESCE(SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END), 0) AS rejected_count
                 FROM orders
             """)
@@ -500,7 +615,7 @@ class Database:
             res["ref_sum"] = round(float(ref_row["ref_sum"]), 2) if ref_row else 0.0
             return res
 
-    # --- Сообщения (вопросы) ---
+    # --- Сообщения ---
 
     async def add_delivered_question(
         self,
@@ -567,7 +682,7 @@ class Database:
         async with self.connect() as db:
             return await self.one(db, "SELECT * FROM messages WHERE id=?", (qid,))
 
-    # --- Premium и статистика ---
+    # --- Premium ---
 
     async def get_premium_info(self, uid: int):
         async with self.connect() as db:
@@ -642,3 +757,259 @@ class Database:
         async with self.connect() as db:
             async with db.execute("SELECT user_id FROM users") as cur:
                 return [r["user_id"] for r in await cur.fetchall()]
+
+    # --- Жалобы ---
+
+    async def add_complaint(
+        self, reporter_id: int, target_id: int, message_id: int | None, reason: str | None
+    ) -> int:
+        async with self.connect() as db:
+            cur = await db.execute("""
+                INSERT INTO complaints (reporter_id, target_id, message_id, reason, status, created_at)
+                VALUES (?, ?, ?, ?, 'pending', ?)
+            """, (reporter_id, target_id, message_id, reason, now_iso()))
+            cid = cur.lastrowid
+            await cur.close()
+            await db.execute(
+                "UPDATE users SET complaints_count = complaints_count + 1 WHERE user_id=?",
+                (target_id,),
+            )
+            await db.commit()
+            return cid
+
+    async def get_complaint(self, cid: int):
+        async with self.connect() as db:
+            return await self.one(db, "SELECT * FROM complaints WHERE id=?", (cid,))
+
+    async def list_pending_complaints(self, limit: int = 10, offset: int = 0):
+        async with self.connect() as db:
+            async with db.execute(
+                "SELECT * FROM complaints WHERE status='pending' ORDER BY id DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            ) as cur:
+                return await cur.fetchall()
+
+    async def count_pending_complaints(self) -> int:
+        async with self.connect() as db:
+            row = await self.one(db, "SELECT COUNT(*) AS c FROM complaints WHERE status='pending'")
+            return int(row["c"]) if row else 0
+
+    async def resolve_complaint(self, cid: int, status: str, handled_by: int | None = None) -> bool:
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            row = await self.one(db, "SELECT status FROM complaints WHERE id=?", (cid,))
+            if not row or row["status"] != "pending":
+                return False
+            await db.execute(
+                "UPDATE complaints SET status=?, handled_by=?, handled_at=? WHERE id=?",
+                (status, handled_by, now_iso(), cid),
+            )
+            await db.commit()
+            return True
+
+    # --- Бан / блокировки ---
+
+    async def ban_user(self, uid: int) -> bool:
+        async with self.connect() as db:
+            cur = await db.execute("UPDATE users SET is_banned=1 WHERE user_id=?", (uid,))
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def unban_user(self, uid: int) -> bool:
+        async with self.connect() as db:
+            cur = await db.execute("UPDATE users SET is_banned=0 WHERE user_id=?", (uid,))
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def is_banned(self, uid: int) -> bool:
+        async with self.connect() as db:
+            row = await self.one(db, "SELECT is_banned FROM users WHERE user_id=?", (uid,))
+            return bool(row and row["is_banned"])
+
+    async def block_user(self, blocker_id: int, blocked_id: int) -> bool:
+        async with self.connect() as db:
+            try:
+                await db.execute(
+                    "INSERT OR IGNORE INTO user_blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)",
+                    (blocker_id, blocked_id, now_iso()),
+                )
+                await db.commit()
+                return True
+            except Exception:
+                return False
+
+    async def unblock_user(self, blocker_id: int, blocked_id: int) -> bool:
+        async with self.connect() as db:
+            cur = await db.execute(
+                "DELETE FROM user_blocks WHERE blocker_id=? AND blocked_id=?",
+                (blocker_id, blocked_id),
+            )
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def is_blocked(self, sender_id: int, recipient_id: int) -> bool:
+        async with self.connect() as db:
+            row = await self.one(
+                db,
+                "SELECT 1 FROM user_blocks WHERE blocker_id=? AND blocked_id=?",
+                (recipient_id, sender_id),
+            )
+            return row is not None
+
+    # --- Кредиты открытия автора ---
+
+    async def get_reveal_credits(self, uid: int) -> int:
+        async with self.connect() as db:
+            row = await self.one(db, "SELECT reveal_credits FROM users WHERE user_id=?", (uid,))
+            return int(row["reveal_credits"]) if row else 0
+
+    async def add_reveal_credits(self, uid: int, amount: int) -> int:
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            row = await self.one(db, "SELECT reveal_credits FROM users WHERE user_id=?", (uid,))
+            if not row:
+                await db.rollback()
+                raise ValueError("Пользователь не найден.")
+            new_val = max(0, int(row["reveal_credits"]) + int(amount))
+            await db.execute("UPDATE users SET reveal_credits=? WHERE user_id=?", (new_val, uid))
+            await db.commit()
+            return new_val
+
+    async def set_reveal_credits(self, uid: int, amount: int) -> int:
+        async with self.connect() as db:
+            new_val = max(0, int(amount))
+            await db.execute("UPDATE users SET reveal_credits=? WHERE user_id=?", (new_val, uid))
+            await db.commit()
+            return new_val
+
+    async def consume_reveal_credit(self, uid: int) -> bool:
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            row = await self.one(db, "SELECT reveal_credits FROM users WHERE user_id=?", (uid,))
+            if not row or int(row["reveal_credits"]) <= 0:
+                return False
+            await db.execute(
+                "UPDATE users SET reveal_credits = reveal_credits - 1 WHERE user_id=?",
+                (uid,),
+            )
+            await db.commit()
+            return True
+
+    async def log_reveal(self, uid: int, message_id: int, cost: float, used_credit: bool) -> int:
+        async with self.connect() as db:
+            cur = await db.execute("""
+                INSERT INTO reveal_log (user_id, message_id, cost, used_credit, created_at)
+                VALUES (?, ?, ?, ?, ?)
+            """, (uid, message_id, float(cost), 1 if used_credit else 0, now_iso()))
+            rid = cur.lastrowid
+            await cur.close()
+            await db.commit()
+            return rid
+
+    async def mark_message_revealed(self, qid: int, revealed_by: int):
+        async with self.connect() as db:
+            await db.execute(
+                "UPDATE messages SET is_revealed=1, revealed_by=? WHERE id=?",
+                (revealed_by, qid),
+            )
+            await db.commit()
+
+    # --- Ответы (для рейтинга по периодам) ---
+
+    async def log_reply_event(self, uid: int):
+        async with self.connect() as db:
+            await db.execute(
+                "INSERT INTO reply_events (user_id, created_at) VALUES (?, ?)",
+                (uid, now_iso()),
+            )
+            await db.execute(
+                "UPDATE users SET replies_sent = replies_sent + 1 WHERE user_id=?",
+                (uid,),
+            )
+            await db.commit()
+
+    # --- Рейтинг ---
+
+    async def _rating_value_expr(self, kind: str, period: str) -> tuple[str, tuple]:
+        """Возвращает (SQL-выражение значения, параметры) для рейтинга."""
+        since = _period_since(period)
+
+        if kind == "received":
+            if since:
+                return (
+                    "(SELECT COUNT(*) FROM messages m WHERE m.recipient_id = u.user_id AND m.created_at >= ?)",
+                    (since,),
+                )
+            return ("u.received_messages", ())
+        if kind == "sent":
+            if since:
+                return (
+                    "(SELECT COUNT(*) FROM messages m WHERE m.sender_id = u.user_id AND m.created_at >= ?)",
+                    (since,),
+                )
+            return ("u.sent_messages", ())
+        if kind == "replies":
+            if since:
+                return (
+                    "(SELECT COUNT(*) FROM reply_events r WHERE r.user_id = u.user_id AND r.created_at >= ?)",
+                    (since,),
+                )
+            return ("u.replies_sent", ())
+        if kind == "invited":
+            if since:
+                return (
+                    "(SELECT COUNT(*) FROM users x WHERE x.referral_user_id = u.user_id AND x.registered_at >= ?)",
+                    (since,),
+                )
+            return ("u.invited_users", ())
+        if kind == "balance":
+            return ("u.balance", ())
+        raise ValueError(f"Неизвестный тип рейтинга: {kind}")
+
+    async def get_leaderboard(self, kind: str, period: str = "all", limit: int = 10):
+        """Топ-N с учётом hide_from_rating. Скрытые не показываются, но их место считается."""
+        expr, params = await self._rating_value_expr(kind, period)
+        sql = f"""
+            SELECT u.user_id, u.user_name, u.username, u.hide_exact,
+                   {expr} AS value
+            FROM users u
+            WHERE u.is_banned = 0 AND u.hide_from_rating = 0 AND {expr} > 0
+            ORDER BY value DESC
+            LIMIT ?
+        """
+        # expr дублируется в SELECT и WHERE, поэтому params дважды
+        args = (*params, *params, limit)
+        async with self.connect() as db:
+            async with db.execute(sql, args) as cur:
+                return await cur.fetchall()
+
+    async def get_user_rank(self, uid: int, kind: str, period: str = "all") -> int | None:
+        """Место пользователя в рейтинге (1-based) среди всех не-забаненных, включая скрытых."""
+        expr, params = await self._rating_value_expr(kind, period)
+        async with self.connect() as db:
+            my = await self.one(
+                db, f"SELECT {expr} AS value FROM users u WHERE u.user_id=?", (*params, uid)
+            )
+            if not my:
+                return None
+            my_val = my["value"]
+            if my_val is None or float(my_val) <= 0:
+                return None
+            row = await self.one(
+                db,
+                f"SELECT COUNT(*) AS c FROM users u WHERE u.is_banned=0 AND {expr} > ?",
+                (*params, my_val),
+            )
+            return (int(row["c"]) + 1) if row else None
+
+    async def get_top_rank_and_value(self, uid: int, kind: str, period: str = "all", top: int = 10) -> tuple[int | None, Any]:
+        """Возвращает (место, значение) или (None, None), если пользователь не в топ-N."""
+        rank = await self.get_user_rank(uid, kind, period)
+        if rank is None or rank > top:
+            return None, None
+        expr, params = await self._rating_value_expr(kind, period)
+        async with self.connect() as db:
+            my = await self.one(
+                db, f"SELECT {expr} AS value FROM users u WHERE u.user_id=?", (*params, uid)
+            )
+            return rank, (my["value"] if my else None)
